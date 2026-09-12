@@ -13,6 +13,8 @@ frontend/dist
 Statements
 data
 logs
+temp
+.env
 example_data/data
 example_data/Statements
 
