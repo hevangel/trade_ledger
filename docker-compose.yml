@@ -1,4 +1,24 @@
 services:
+  # One-shot market-data refresh used by the nightly Jenkins pipeline (see
+  # Jenkinsfile) and for pinned local runs:
+  #   docker compose run --rm market-refresh ledger market refresh-all
+  # The data/ bind source MUST be the absolute HOST path (WORKSPACE_DIR_HOST in
+  # .env) when the compose CLI runs inside the Jenkins container: a relative
+  # source is resolved by the Docker daemon inside the Docker Desktop VM and
+  # the refresh would silently write an orphan market.duckdb there
+  # (knowledge_base/doc/jenkins-pipeline.md, 2026-08-14 lesson).
+  market-refresh:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: trade-history-market:latest
+    environment:
+      LEDGER_PROFILE: real
+      LEDGER_DATA_DIR: /app/data
+    volumes:
+      - ${WORKSPACE_DIR_HOST:-.}/data:/app/data
+      - ${WORKSPACE_DIR_HOST:-.}/logs:/app/logs
+
   backend:
     build:
       context: .
