@@ -58,7 +58,7 @@ src/ledger/
 frontend/src/
   App.tsx                   tab routing and global controls
   portfolio.tsx             preferences and account portfolios
-  tabs/                     seven current screens
+  tabs/                     Seven screens, loaded by route; Verify includes summary/queue
 ```
 
 There is no `src/ledger/analytics/` package. Analytics queries currently live

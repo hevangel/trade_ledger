@@ -124,10 +124,20 @@ def _source_coverage(pdf: PdfText, statements: list[ParsedStatement]) -> dict:
 def _cash_checks(statement: ParsedStatement) -> list[dict]:
     checks: list[dict] = []
     for cash in statement.cash_balances:
+        # Mirror the pipeline's cash rule: an explicit cash_delta (in-kind
+        # transfers, book-cost return of capital) overrides net_amount.
         deltas = [
-            transaction.net_amount
+            (
+                transaction.cash_delta
+                if transaction.cash_delta is not None
+                else transaction.net_amount
+            )
             for transaction in statement.transactions
-            if transaction.currency == cash.currency and transaction.net_amount is not None
+            if transaction.currency == cash.currency
+            and (
+                transaction.cash_delta is not None
+                or transaction.net_amount is not None
+            )
         ]
         missing = sum(
             1

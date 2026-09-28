@@ -4,7 +4,33 @@ This document describes the schema currently implemented. Exact SQLite DDL is
 owned by `src/ledger/db/schema.sql`; exact DuckDB DDL is the `DDL` string in
 `src/ledger/db/duckdb_store.py`. Update code and this spec together.
 
-## SQLite ledger (schema version 11)
+## SQLite ledger (schema version 15)
+
+Optional `instruments.listing_start_date` distinguishes reviewed generations
+of a reused ticker. A populated date adds `|LISTED|<date>` to the canonical
+listing key; the broker symbol remains unchanged. Existing unqualified keys
+remain stable. Source activation supplies this field only with dated evidence;
+it does not infer a generation from similar names or reconciliation residuals.
+Provider mappings are not copied to a historical generation.
+
+TD's USD ARNC listing from November 1, 2016 through March 2020, plus the
+explicit old Arconic Inc. April exchange/allocation rows, uses the 2016-11-01
+generation. The new Arconic Corporation remains a separate ARNC instrument.
+Sources: [2016 trading launch](https://www.howmet.com/press-release/2016-11-01/arconic-launches-as-strong-standalone-company-global-leader-in-multi-materials-innovation-precision-engineering-and-advanced-manufacturing/)
+and [2020 separation FAQ](https://www.howmet.com/investor-faq/).
+
+The new Alcoa Corporation's USD AA listing similarly uses 2016-11-01, while
+the original Alcoa Inc. retains its prior unqualified AA key. Exact reviewed
+names and source dates distinguish the parent exchange from the spun-off
+holding. Provider metadata remains separate; the modern Yahoo AA mapping
+belongs to the new corporation, not the historical parent.
+
+`transaction_cash_groups` links fill transaction IDs to an explicit printed
+order reference and the complete supporting order text. Each fill retains its
+reported cash cell, including NULL; exactly one member carries aggregate cash.
+Foreign-key cascade removes memberships when source transactions are replaced.
+Readers revalidate full membership, identity and date/currency compatibility;
+an incomplete or conflicting group never suppresses missing-cash diagnostics.
 
 SQLite has no dedicated date, datetime, or enum storage class. Business dates
 therefore remain canonical `YYYY-MM-DD` `TEXT`, and audit timestamps use one
@@ -30,6 +56,33 @@ the row's native `currency`.
 | Metadata | `schema_meta` | current schema version |
 
 ### Canonical instrument identity
+
+A non-traded `other` or `equity` instrument with an empty broker symbol and a
+reviewed security key uses `ik1|<asset-type>|SECURITY|<security-key>|<currency>`. The identifier
+is not stored as a ticker. Its security and issuer names remain required;
+parser validation accepts this form only with
+`reviewed_security_identifier` provenance. Normal ticker keys are unchanged.
+
+The exact TD USD name ESCROW-ALTABA INC maps to `cusip:021ESC017`, supported
+by the issuer's [February 17, 2023 distribution notice](https://altaba.com/wp-content/uploads/2025/11/Altaba-19a-1-Notice-2.17.23-Distribution-Combined.pdf),
+which separately lists the old share CUSIP and escrow CUSIP. No market-provider
+symbol or automatic cross-currency journal permission is assigned.
+
+The exact reviewed TD CAD Nortel Networks Corporation common-share holding
+uses `cusip:656568508` after June 28, 2013. The broker ticker remains blank.
+The issuer/monitor's [June 20, 2013 notice](https://finance.yahoo.com/news/nortel-announces-closure-share-transfer-024235360.html)
+identifies this common-share CUSIP separately from Nortel Networks Limited's
+preferred-share CUSIPs. [DTCC's October 14, 2015 notice](https://www.dtcc.com/globals/pdfs/2015/october/14/otc-198)
+corroborates the corporation identifier. Historical OTC symbols are not
+substituted into the broker ticker or used to value the unavailable holding.
+
+The exact reviewed TD CAD Battery Technologies Inc. common-share name uses
+`cusip:07132T102` after March 1, 2011. [DTCC OTC 040, page 2](https://www.dtcc.com/globals/pdfs/2011/march/01/otc-040)
+identifies that security and its suspension. Its historical OTC symbol is not
+substituted for the blank broker ticker. Complete corporation wording is
+required, including the wrapped INC on the defunct-security removal. This
+does not apply to Advanced Battery Technologies or preferred shares. There
+is no provider mapping or automatic cross-currency journal permission.
 
 `instruments.instrument_key` is non-null and unique. The shared normalizer in
 `identity.py` produces `ik1` keys from asset type, normalized symbol, and
@@ -83,6 +136,11 @@ committed `data/ticker_changes.json` (both printed symbols, asset
 type/currency, option economics when applicable, effective date, evidence)
 and writes rows with `status = 'reviewed'` and no sources row: curated state
 that re-ingest never deletes. The position rollforward consumes both statuses.
+For reviewed option strike adjustments, `option_strike` identifies the old
+contract and optional `to_option_strike` identifies the new contract; expiry,
+type and native currency stay the same. The two symbols may match only when
+an explicit distinct destination strike is supplied. This does not merge the
+two contract identities. Both must resolve uniquely before any records write.
 
 A related reviewed path keeps one identity instead of two. When the reviewed
 decision is that both printed symbols denote the *same* instrument (TD
@@ -167,6 +225,10 @@ or named/fingerprinted algorithms, not quantities that support arithmetic.
 `transactions.quantity` and amount fields retain the reported parser values.
 `position_delta`, `cash_delta`, and `cash_effective_date` hold the normalized
 effects used by new consumers; `net_amount` remains a compatibility field.
+`cash_effective_precision` distinguishes an `exact` effective date from
+`statement_period` ownership. Statement-period rows retain the broker-printed
+`trade_date`, require a null `cash_effective_date`, and use their owning
+statement's period as the only supported cash interval.
 When a generic split, name change, spinoff, or merger has no explicit safe
 position effect, `position_delta` remains null rather than being fabricated as
 zero; the rollforward can still resolve such legs when they are linked as
@@ -190,7 +252,7 @@ The description and reported numeric fields remain
 unchanged. Existing transaction and checkpoint evidence is sufficient for this
 derivation, while `instrument_aliases` remains reserved for reviewed mappings.
 
-Parser-contract v6 includes v3's `related_instrument` and
+Parser-contract v7 includes v3's `related_instrument` and
 `corporate_action_ratio` support and makes semantic evidence identity
 independent of replaceable geometry. It also carries resolver-assigned
 issuer/security/provider-listing metadata without making parsers network-aware.
@@ -267,6 +329,19 @@ broker display symbol. Provider syntax embeds the exchange/listing distinction
 needed by the current Yahoo source; SQLite owns the explicit mapping.
 
 ## Current migration behavior
+
+The declared current version and canonical DDL both record **14**. `init_db`
+installs idempotent current tables/triggers and compatibility upgrades before
+writing that version. Existing live version 11 is not silently upgraded by the
+HTTP server. Schema version is the database format, not a claim of source review.
+Version 12 includes the optional statement `security_description` field and the
+symbol-normalization contract present in canonical DDL.
+
+Shadow builds preserve reviewed symbol normalizations, remap canonical
+instrument IDs, and include rules in the reproducibility fingerprint. Manual
+transaction identity resolutions are reapplied through unique semantic evidence
+keys before reconciliation; missing or ambiguous source/supporting evidence
+blocks the build. Reported transaction amounts are never copied as adjustments.
 
 `db init` executes idempotent DDL and a tested v5-to-v6 compatibility migration
 in `db/sqlite.py`, then installs current domain triggers on older tables. The

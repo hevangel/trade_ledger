@@ -11,7 +11,8 @@ it updates preferences in JSON, not SQLite.
 | root | `GET /health` | liveness and app identity |
 | `/transactions` | list (including read-only opening positions; filterable by date, institution, account, symbol, type, currency, min \|amount\|), accounts, referenced symbols, transaction types, currencies, latest date. `symbols`/`txn-types`/`currencies` accept an optional `account_id` CSV to scope the option lists | Transactions/filter controls |
 | `/monthly` | `GET /dates`, `GET /snapshot`, `GET /diff` | canonical point-in-time holdings and comparison |
-| `/export` | `GET /yahoo-csv` | selected portfolio as a Yahoo Finance lots-import CSV |
+| `/export` | `GET /yahoo-csv`, `/holdings-csv`, `/transactions-csv` | read-only native-currency exports and supported Yahoo lots |
+| root | `GET /overview`, `GET /quality` | portfolio summary and canonical-statement review queue, scoped by account_id |
 | `/performance` | `GET /total`, `GET /cash` | canonical holdings value series and reported cash checkpoints |
 | `/research` | `GET /prices`, `/trades`, `/financials` | dated multi-ticker security research |
 | `/viz` | `GET /holdings_by_sector`, `/correlation`, `/rrg` | visual analytics |
@@ -22,6 +23,17 @@ There are no upload, import, LLM draft-parser, explainer, or HTTP
 reconciliation-rebuild endpoints in the current route set.
 
 ## Tabs
+
+Verify is the default route (`/` and the former `/overview` redirect to `/verify`).
+Its collapsible portfolio summary shows native-currency totals or explicitly partial known-value
+subtotals, valuation coverage, reported cash subtotals, and statement/price dates.
+CSV downloads remain visible above the statement workspace. A separate collapsible
+review queue can be searched by institution, account, date or translated issue label.
+Selecting a queue entry selects the statement, clears conflicting filters, and moves keyboard
+focus to its controls. The PDF renderer and bidirectional row highlighting are
+unchanged. The queue excludes
+superseded statement revisions and prioritizes unresolved identities/quarantine,
+then residuals and recent periods. Expandable details show diagnostic counts.
 
 1. Transactions: filterable ledger events and explicit opening positions.
 2. Monthly: snapshot/date comparison and native/converted totals; the active
@@ -35,10 +47,9 @@ reconciliation-rebuild endpoints in the current route set.
    holdings from `GET /export/yahoo-csv` in Yahoo Finance's lots-import
    format (`Symbol, Trade Date, Purchase Price, Quantity`, empty Trade Date):
    only instruments with a Yahoo `candidate`/`verified` market-symbol mapping
-   are exported, short (non-positive) quantities are exported with quantity
-   ``0`` (Yahoo rejects negative lots), and cash, incomplete holdings, and
-   unmapped instruments are skipped — the skipped symbols are reported below
-   the toolbar.
+   are exported. Short (non-positive) quantities are skipped because Yahoo
+   rejects negative lots; cash, incomplete holdings, and unmapped instruments
+   are also skipped, with each reason reported below the toolbar.
 3. Performance: native-currency value/cash history with bounded forward fill.
 4. Research: price, trade, and fundamental detail; moving averages use full
    fetched history before the visible period is clipped. Dated ticker lineages
@@ -154,6 +165,32 @@ and rate date. When both currencies are present but no FX rate exists for the
 as-of date, the UI shows per-currency totals only and a hint that the combined
 total is unavailable.
 
+Monthly totals expose nullable `native` complete valuations, `known_native`
+subtotals, and per-currency `coverage`: `market_value`, `known_value`,
+`holding_count`, `valued_count`, `missing_count`, and `reasons`. Missing values,
+stale prices, incomplete scopes, and reconciliation blockers prevent a complete
+total. Reconciliation-unavailable alone is informational for a fully reported
+valuation. Latest partial/unknown scopes block totals even if no readable
+holding exists in that scope. FX conversions require complete inputs.
+Performance rows use the same coverage fields. Expired checkpoints remain
+missing observations rather than disappearing into a zero sum; unavailable
+observations render as chart gaps. Percentages are labeled Account value change,
+include cash flows, and have no benchmark overlay. FX notes use the final plotted
+date in the selected period. Unknown/zero starting values have no percentage.
+
+Holdings CSV includes native currency, broker/listing identity, reported book
+cost (not tax cost basis), checkpoint and price dates, quality, and provenance.
+Transactions CSV includes all canonical broker events in the account/date scope
+(without the UI row limit), source IDs, reported native amounts, fees, and
+identity quality; initial-position anchors are not transactions. CSV text fields
+are protected against spreadsheet formula interpretation. Neither export writes
+the ledger or uploads to an external service.
+
+Yahoo skip reports carry the full skipped count plus up to 20 labels; the
+truncation marker is ASCII and non-ASCII labels are percent-encoded for HTTP
+header safety, then decoded by the UI. Large portfolios do not fail export
+because of a non-Latin-1 ellipsis.
+
 `GET /performance/total` also returns `usd_cad` (date, rate) pairs from the
 market database so Performance can draw a presentation-only combined
 CAD-equivalent series; the rate and rate date are shown next to it. `GET
@@ -173,15 +210,18 @@ the scoped accounts) for the Visualisations **Assets** table: resolved
 holdings checkpoint date (`as_of_date`), latest close/adj close on or before
 the selected date, Yahoo `market_cap`, 30-day annualized realized (historical)
 volatility computed from `daily_prices`, the latest `option_implied_vol` IV
-at or before the selected date with its trade date, and per-window sparkline
-series (`1w`/`1mo`/`3mo`/`1y`/`3y`, downsampled to ≤24 adjusted closes) with
-each window's first→last % change. Holdings resolve to the latest complete
+at or before the selected date with its trade date, per-window % changes for
+every window (`pcts`, 1mo/3mo/6mo/1y/3y/5y/10y), and one selectable price
+sparkline (`spark`, ≤24 downsampled adjusted closes) over the requested
+`window` (default `1mo`). Holdings resolve to the latest complete
 checkpoint on or before the selected date while the market side clamps to the
 selected date itself, so the default (today) view shows the freshest prices.
 When a Yahoo close is unavailable, `price` falls back to the broker-reported
 unit value when one is present and `price_source` is `broker`; otherwise the
 price is null. The frontend prefixes broker fallbacks with `~`, hides the
-Value column, and makes every displayed header sortable. The table respects
+Value column, links each ticker to the Research tab, selects the sparkline
+window from a dropdown beside the date picker, and makes every displayed
+header sortable. The table respects
 the tab's institution/account filters and its sparkline cells shade red/green
 by the window's loss/gain magnitude with the signed percentage overlaid.
 
@@ -215,7 +255,8 @@ by the window's loss/gain magnitude with the signed percentage overlaid.
 - The treemap sizes rectangles in each holding's native currency, states the
   per-currency totals, and never silently converts; the gain/loss/no-data
   color legend is rendered above the chart.
-- Performance can overlay a benchmark ETF (rebased % from the selected
-  period start) alongside the native-currency and combined CAD-equivalent
-  series; selecting a benchmark forces the % view.
+- Transactions, Performance, and Visualisations share synchronous portfolio-aware
+  account filtering; excluded selections cannot leak into a request during a
+  portfolio change. An explicit All accounts override restores the full scope.
+- Each tab is loaded by route; heavy chart/PDF bundles are deferred until needed.
 - A frontend change must pass `npm run build`.

@@ -1,3 +1,5 @@
+import pytest
+
 from ledger.db import sqlite as sqlite_db
 from ledger.ingest.identity_resolution import resolve_parse_result
 from ledger.parsers.types import (
@@ -144,6 +146,40 @@ def test_exact_same_statement_symbol_uses_holding_asset_identity(tmp_path):
     assert counts == {"printed_symbol": 1, "same_statement_symbol": 1}
     assert transaction_instrument.asset_type == "equity"
     assert transaction_instrument.resolution_method == "same_statement_symbol"
+
+
+@pytest.mark.parametrize("asset_type", ["equity", "etf"])
+def test_underlying_sale_is_not_replaced_by_same_symbol_option(tmp_path, asset_type):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    underlying = ParsedInstrument(asset_type, "JETS", "USD")
+    option = ParsedInstrument(
+        "option", "JETS", "USD", option_root="JETS",
+        option_expiry="2023-03-17", option_strike=18, option_type="PUT",
+    )
+    statement = ParsedStatement(
+        account=ParsedAccount("TEST-1", "Cash"),
+        period_start="2022-12-01", period_end="2022-12-30",
+        positions=[ParsedPosition(
+            instrument=option, quantity=-50, avg_cost=None, book_value=None,
+            market_price=None, market_value=None, unrealized_pnl=None, currency="USD",
+        )],
+        transactions=[ParsedTxn(
+            trade_date="2022-12-07", settle_date=None, txn_type="sell",
+            instrument=underlying, quantity=-6000, price=None, gross_amount=None,
+            commission=None, other_fees=None, net_amount=100000, currency="USD",
+            description="ETF SERIES SOLUTIONS U S GLOBAL JETS ETF",
+            raw_line="Sold ETF SERIES SOLUTIONS U S GLOBAL JETS ETF -6000",
+        )],
+    )
+    with sqlite_db.session(db_path) as conn:
+        resolve_parse_result(conn, institution_code="CIBC_ID",
+                             result=ParseResult("test", "1", statements=[statement]))
+    assert underlying.asset_type == asset_type
+    assert underlying.option_expiry is None
+    assert underlying.resolution_method == "printed_symbol"
+    assert statement.transactions[0].quantity == -6000
+    assert option.asset_type == "option"
 
 
 def test_option_contract_is_not_collapsed_to_underlying_listing(tmp_path):

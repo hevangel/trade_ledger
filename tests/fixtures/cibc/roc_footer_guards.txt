@@ -1,0 +1,27 @@
+# Synthetic fixture: strict year-end ROC disclosure and printer-footer guards.
+# No real customer data.
+Investor's Edge Investment Account
+Account # 555-77777
+February 1-February 28, 2027
+
+Account Activity — Canadian Dollars
+Feb 1 — Opening cash balance — — $1,000.00
+Feb 5 Rtn of Cap SAMPLE YEAR END FUND — — —
+CLASS F
+RTN OF CAPITAL YEAREND
+VALUE $ 919.37
+Feb 6 Rtn of Cap SAMPLE CASH FUND — — $55.00
+ETF RTN OF CAPTL 100 SHS
+Feb 7 Rtn of Cap SAMPLE INCOMPLETE FUND — — —
+CLASS F
+Feb 28 — Closing cash balance — — $1,055.00
+VALUE 123.45
+*04013900*
+060015
+Member of the Canadian Investor Protection Fund HRI-*04013900*
+060015
+654321
+
+Portfolio Assets — Canadian Dollars
+Cash & Cash Equivalents
+Cash 1,055.00 1,055.00

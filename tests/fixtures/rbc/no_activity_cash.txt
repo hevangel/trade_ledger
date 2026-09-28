@@ -1,0 +1,19 @@
+# Synthetic fixture: no real customer data.
+RBC Direct Investing
+Cdn. Dollar Statement 2026
+Your Account Number: 111-22222-3-4
+Order Execution Only MAY 29
+Date of Last Statement: APR. 30, 2026
+Cash Balance
+ACCOUNT OPENING BALANCE CLOSING BALANCE
+TYPE AT APR. 30 AT MAY 29
+Margin - Long $120.00 $120.00
+Asset Review
+SECURITY QUANTITY/ MKT. BOOK MARKET
+SYMBOL SEGREGATED PRICE COST VALUE
+Common Shares
+ALPHA CORP AAA 10 20.000 200.00 $200.00
+CLASS A 8
+Other
+CALL .BBB 06/19/26 35 1 2.000 100.00 200.00
+SAMPLE TRUST SERIES 1

@@ -1,11 +1,12 @@
 import { NavLink, Routes, Route, Navigate } from "react-router-dom";
-import Transactions from "./tabs/Transactions";
-import Monthly from "./tabs/Monthly";
-import Performance from "./tabs/Performance";
-import Research from "./tabs/Research";
-import Viz from "./tabs/Viz";
-import Verify from "./tabs/Verify";
-import Config from "./tabs/Config";
+import { lazy, Suspense } from "react";
+const Transactions = lazy(() => import("./tabs/Transactions"));
+const Monthly = lazy(() => import("./tabs/Monthly"));
+const Performance = lazy(() => import("./tabs/Performance"));
+const Research = lazy(() => import("./tabs/Research"));
+const Viz = lazy(() => import("./tabs/Viz"));
+const Verify = lazy(() => import("./tabs/Verify"));
+const Config = lazy(() => import("./tabs/Config"));
 import { PortfolioPicker, LanguagePicker, usePortfolio } from "./portfolio";
 import { useI18n } from "./i18n";
 
@@ -68,8 +69,9 @@ export default function App() {
         </span>
       </nav>
       <main>
-        <Routes>
-          <Route path="/" element={<Navigate to="/transactions" replace />} />
+        <Suspense fallback={<p role="status">{t("investor.loading")}</p>}><Routes>
+          <Route path="/" element={<Navigate to="/verify" replace />} />
+          <Route path="/overview" element={<Navigate to="/verify" replace />} />
           <Route path="/transactions" element={<Transactions />} />
           <Route path="/monthly" element={<Monthly />} />
           <Route path="/performance" element={<Performance />} />
@@ -78,7 +80,7 @@ export default function App() {
           <Route path="/viz" element={<Viz />} />
           <Route path="/verify" element={<Verify />} />
           <Route path="/config" element={<Config />} />
-        </Routes>
+        </Routes></Suspense>
       </main>
     </>
   );

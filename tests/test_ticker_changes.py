@@ -279,7 +279,7 @@ def test_reviewed_ticker_change_supersedes_predecessor_rollforward(tmp_path):
             conn,
             from_instrument_id=old_id,
             to_instrument_id=new_id,
-            effective_date="2024-07-31",
+            effective_date="2024-07-15",
             conversion_ratio=1.0,
             resolution_method="reviewed_statement_reprint",
             resolution_confidence=0.95,
@@ -304,6 +304,10 @@ def test_reviewed_ticker_change_supersedes_predecessor_rollforward(tmp_path):
     assert "SOXS1" in by_symbol["5SOXS"][5]
     assert by_symbol["SOXS1"][:5] == (0.0, 0.0, -20.0, -20.0, "reconciled")
 
+    before = holdings_at("2024-07-14", path=db_path, market_path=tmp_path / "missing.duckdb")
+    assert [(row["symbol"], row["quantity"]) for row in before] == [("5SOXS", -20.0)]
+    effective = holdings_at("2024-07-15", path=db_path, market_path=tmp_path / "missing.duckdb")
+    assert [(row["symbol"], row["quantity"]) for row in effective] == [("SOXS1", -20.0)]
     rows = holdings_at("2024-08-15", path=db_path, market_path=tmp_path / "missing.duckdb")
     assert len(rows) == 1
     assert rows[0]["symbol"] == "SOXS1"
@@ -362,6 +366,35 @@ def test_reviewed_ticker_change_outside_interval_leaves_checks_failing(tmp_path)
             (jul,),
         ).fetchall()
     assert all(row["status"] == "unexplained_residual" for row in statuses)
+
+
+def test_reviewed_option_strike_change_requires_distinct_exact_contracts(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        ids = [sqlite_db.upsert_instrument(
+            conn, asset_type="option", symbol="QQQ", currency="USD",
+            option_root="QQQ", option_expiry="2024-03-15",
+            option_strike=strike, option_type="PUT",
+        ) for strike in (225, 224.78)]
+        entry = dict(from_symbol="QQQ", to_symbol="QQQ", asset_type="option",
+                     currency="USD", option_expiry="2024-03-15", option_type="PUT",
+                     option_strike=225, to_option_strike=224.78, effective_date="2023-12-27")
+        for bad in (225, 0, float("nan"), True):
+            with pytest.raises(ValueError):
+                apply_reviewed_ticker_changes(conn, [dict(entry, to_option_strike=bad)])
+        with pytest.raises(ValueError, match="expected exactly one"):
+            apply_reviewed_ticker_changes(conn, [dict(entry, to_option_strike=224.79)])
+        assert conn.execute("SELECT COUNT(*) FROM instrument_ticker_changes").fetchone()[0] == 0
+        assert apply_reviewed_ticker_changes(conn, [entry])["inserted"] == 1
+        assert tuple(conn.execute("SELECT from_instrument_id,to_instrument_id FROM instrument_ticker_changes").fetchone()) == tuple(ids)
+        from ledger.ingest.reconcile import _position_interval_replay
+
+        replay = _position_interval_replay(
+            conn, account_id=0, currency="CAD", prior_checkpoint="2023-11-30",
+            current_checkpoint="2023-12-31", prior_rows={},
+        )
+        assert replay[0] == {} and replay[4] == {}
 
 
 def test_apply_reviewed_ticker_changes_validates_before_writing(tmp_path):

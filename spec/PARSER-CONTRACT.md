@@ -5,6 +5,11 @@ runtime validation boundary used before persistence.
 
 ## Current interface
 
+`ParsedInstrument.listing_start_date` is optional reviewed listing-generation
+metadata. It distinguishes reused ticker identities without changing the
+printed symbol. Source dates and exact reviewed identity evidence must support
+it; all same-statement identity copying and persistence retain the field.
+
 A registered parser exposes:
 
 ```python
@@ -31,7 +36,18 @@ Exact fields and the `TxnType` literal vocabulary are defined in
 contract on the complete `ParseResult` before staged ingestion writes any
 statement children.
 
-The active parser contract is version `6`. It retains v3's
+`ParsedTxn.cash_group_reference` and `cash_group_evidence` optionally retain
+an explicitly referenced order whose adjacent fills share one printed cash
+cell. All members carry the same reference and source text. Per-fill amounts
+and quantities remain unchanged; blank cash is not converted to zero.
+
+An equity or other instrument without a printed ticker can use a reviewed
+security identifier only with `reviewed_security_identifier` provenance and
+complete issuer/security names and keys. Unknown names alone cannot use this
+exception. Statement quantity and book cost can be known while price and
+market value remain NULL; an identifier does not supply those missing values.
+
+The active parser contract is version `7`. It retains v3's
 `ParsedTxn.related_instrument` and `corporate_action_ratio` support for an
 explicitly printed corporate-action replacement, and changes evidence identity
 so replaceable geometry cannot alter semantic rows. Resolver-only listing
@@ -55,6 +71,10 @@ Version 6 adds statement page ownership and structured scope-blocking issues.
 - Missing or invalid numeric text is `None`/quarantine, never zero by fallback.
 - Transaction signs represent the printed/economic event consistently; no
   consumer should need institution-specific sign guesses.
+- A prior-year book-cost-only adjustment can retain its printed date outside
+  the statement period when its source explicitly prints `NOTIONAL
+  DISTRIBUTION` and `ADJUSTMENT TO BOOK COST`, it has no quantity, and its cash
+  delta is zero. An incomplete row remains quarantined.
 - Output statement identities are unique within a source.
 - Every persisted statement owns an ordered, in-range set of physical PDF
   pages. Multi-statement sources require parser-explicit membership.
@@ -86,6 +106,14 @@ schema/docs, API, and tests updated together.
 
 `reinvest_dividend` is a non-cash position movement: quantity increases by the
 printed units while `cash_delta` is zero. A cash dividend remains `dividend`.
+
+`ParsedTxn.cash_effective_precision` is `exact` by default. A parser may emit
+`statement_period` only when the source cash section explicitly owns the row
+but does not establish a day within that statement period. Such a row preserves
+its printed `trade_date`, has no `cash_effective_date`, and remains invalid if
+the cash scope is incomplete. Possible duplicate rows retain their source
+evidence, are excluded from the cash equation, and make it incomplete rather
+than being selected from a reconciliation residual.
 
 For `name_change`, the shared enrichment accepts explicit phrases such as
 `SYMBOL CHANGE FROM FB TO META`. It rejects company-name-only text and transfer
@@ -129,9 +157,9 @@ to transactions, positions, cash, and quarantine rows, and declare a scope
 `complete` only after recognizing the full relevant section (and, for cash, a
 valid printed closing balance). An unrecognized or incomplete section remains
 `unknown` or is quarantined; it never clears a prior checkpoint by assumption.
-Rows outside a statement's declared period or with an incomplete option
-contract are likewise quarantined until the model can represent the variant
-(for example, a pending transaction) without guessing.
+Rows outside a statement's declared period are quarantined unless the parser
+establishes a supported statement-period cash effect or a documented zero-cash
+movement. Incomplete option contracts remain quarantined.
 
 ## Staged identity resolution
 

@@ -47,7 +47,7 @@ export const api = {
     getJSON<{ as_of_date: string; rows: HoldingRow[]; totals?: SnapshotTotals }>("/monthly/snapshot", p),
   monthlyDiff: (p: { a: string; b: string; account_id?: number[] }) =>
     getJSON<{ a: string; b: string; rows: DiffRow[] }>("/monthly/diff", p),
-  exportYahooCsv: async (p: { month_end?: string; account_id?: number[] } = {}): Promise<{ skipped: string[] }> => {
+  exportYahooCsv: async (p: { month_end?: string; account_id?: number[] } = {}): Promise<{ skipped: string[]; skippedCount: number }> => {
     const url = new URL(API_BASE + "/export/yahoo-csv", window.location.origin);
     if (p.month_end) url.searchParams.set("month_end", p.month_end);
     if (p.account_id && p.account_id.length > 0) {
@@ -66,12 +66,12 @@ export const api = {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
     const [count, ...rest] = (r.headers.get("X-Yahoo-Export-Skipped") || "0:").split(":");
-    const skipped = Number(count) > 0 ? rest.join(":").split(",").filter(Boolean) : [];
-    return { skipped };
+    const skipped = Number(count) > 0 ? rest.join(":").split(",").filter(Boolean).map(decodeURIComponent) : [];
+    return { skipped, skippedCount: Number(count) || 0 };
   },
 
   perfTotal: (p: Record<string, any> = {}) =>
-    getJSON<{ rows: { as_of_date: string; market_value: number; currency: string }[]; forward_fill_max_days: number | null; usd_cad?: [string, number][] }>(
+    getJSON<{ rows: ({ as_of_date: string; currency: string } & ValuationTotal)[]; forward_fill_max_days: number | null; usd_cad?: [string, number][] }>(
       "/performance/total", p),
   perfCash: (p: Record<string, any> = {}) =>
     getJSON<{ rows: { as_of_date: string; currency: string; closing_balance: number }[] }>(
@@ -94,8 +94,8 @@ export const api = {
   vizRRG: (p: { benchmark?: string; window_days?: number; start?: string; end?: string; account_id?: number[] } = {}) =>
     getJSON<{ frames: { date: string; points: { symbol: string; x: number; y: number; sector?: string | null }[] }[] }>(
       "/viz/rrg", p),
-  vizAssets: (p: { month_end?: string; account_id?: number[] } = {}) =>
-    getJSON<{ as_of_date: string | null; price_data_through?: string | null; rows: AssetRow[] }>(
+  vizAssets: (p: { month_end?: string; account_id?: number[]; window?: string } = {}) =>
+    getJSON<{ as_of_date: string | null; window?: string; price_data_through?: string | null; rows: AssetRow[] }>(
       "/viz/assets", p),
 
   config: () => getJSON<UserConfig>("/config"),
@@ -164,7 +164,8 @@ export type AssetRow = {
   hv_30d: number | null;
   iv: number | null;
   iv_date: string | null;
-  sparks: Record<"1w" | "1mo" | "3mo" | "1y" | "3y", Sparkline>;
+  pcts: Partial<Record<"1mo" | "3mo" | "6mo" | "1y" | "3y" | "5y" | "10y", number | null>>;
+  spark: Sparkline;
 };
 
 export type HoldingCheckpointContributor = {
@@ -221,13 +222,23 @@ export type HoldingRow = {
   quality_warnings: string[];
 };
 
+export type ValuationTotal = {
+  market_value: number | null;
+  known_value: number;
+  holding_count: number;
+  valued_count: number;
+  missing_count: number;
+  reasons: string[];
+};
 export type SnapshotTotals = {
-  native?: Record<string, number>;
+  native?: Record<string, number | null>;
+  known_native?: Record<string, number>;
+  coverage?: Record<string, ValuationTotal>;
   combined?: {
     CAD?: number;
     USD?: number;
-    usd_cad?: number;
-    cad_usd?: number;
+    usd_cad?: number | null;
+    cad_usd?: number | null;
     cad_fx_date?: string | null;
     usd_fx_date?: string | null;
   };

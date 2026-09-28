@@ -240,9 +240,11 @@ def quarantine_unsupported_rows(result: ParseResult) -> None:
     period, and an extraction can identify an option while losing part of its
     contract. Out-of-period zero-cash reinvestment echoes have an explicit
     representation (they belong to the printing statement's checkpoint
-    interval — see spec/parsers/TD.md); every other out-of-period row still
-    quarantines until it has one. Move only rows with their printed raw
-    evidence into quarantine instead.
+    interval — see spec/parsers/TD.md), and so do book-cost-only return-of-
+    capital rows (no cash, no position move — the printing statement is their
+    only appearance); every other out-of-period row still quarantines until
+    it has one. Move only rows with their printed raw evidence into
+    quarantine instead.
     """
     for statement in result.statements:
         try:
@@ -264,14 +266,35 @@ def quarantine_unsupported_rows(result: ParseResult) -> None:
                 # date is the only appearance of that row: the dividend's cash
                 # bought units, so recording it here with its printed date is
                 # the pending-row representation (see spec/parsers/TD.md).
-                # Cash-carrying echoes repeat the prior statement's rows and
-                # still quarantine as duplicates.
+                # Cash-carrying rows may be unique later-posted events. Only
+                # explicit statement-period evidence permits their inclusion.
                 drip_echo = (
                     transaction.txn_type == "reinvest_dividend"
                     and not transaction.net_amount
                     and transaction.quantity is not None
                 )
-                if not drip_echo:
+                # An RBC prior-year return of capital adjusts book cost only
+                # ("ADJUSTMENT TO BOOK COST"): no cash and no position move,
+                # so the printed date carries no interval semantics and the
+                # printing statement is its only appearance.
+                book_cost_roc = (
+                    transaction.txn_type == "return_of_capital"
+                    and transaction.cash_delta == 0.0
+                    and transaction.quantity is None
+                )
+                book_cost_adjustment = (
+                    transaction.txn_type == "adjustment"
+                    and transaction.cash_delta == 0.0
+                    and transaction.quantity is None
+                    and "NOTIONAL DISTRIBUTION" in transaction.raw_line.upper()
+                    and "ADJUSTMENT TO BOOK COST" in transaction.raw_line.upper()
+                )
+                statement_period_cash = (
+                    transaction.cash_effective_precision == "statement_period"
+                    and transaction.cash_effective_date is None
+                    and (transaction.cash_delta is not None or transaction.net_amount is not None)
+                )
+                if not (drip_echo or statement_period_cash or book_cost_roc or book_cost_adjustment):
                     reasons.append(
                         "transaction date is outside the statement period; "
                         "pending-row model unavailable"

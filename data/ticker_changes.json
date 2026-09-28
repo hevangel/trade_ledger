@@ -1,3 +1,57 @@
 {
-  "ticker_changes": []
+  "ticker_changes": [
+    {
+      "from_symbol": "QQQ", "to_symbol": "QQQ",
+      "asset_type": "option", "currency": "USD",
+      "option_expiry": "2024-03-15", "option_type": "PUT",
+      "option_strike": 225.0, "to_option_strike": 224.78,
+      "effective_date": "2023-12-27", "conversion_ratio": 1.0,
+      "resolution_method": "reviewed_occ_strike_adjustment",
+      "notes": "OCC 53848 reduces QQQ strikes by 0.21584 rounded to cents. Root, expiry, put/call, premium multiplier and contract count are unchanged. HSBC November and December holdings print the respective old and adjusted strikes.",
+      "evidence": ["https://infomemo.theocc.com/infomemos?number=53848", "HSBC November/December 2023 USD QQQ March 15 2024 PUT holdings"]
+    },
+    {
+      "from_symbol": "QQQ", "to_symbol": "QQQ",
+      "asset_type": "option", "currency": "USD",
+      "option_expiry": "2024-03-15", "option_type": "PUT",
+      "option_strike": 250.0, "to_option_strike": 249.78,
+      "effective_date": "2023-12-27", "conversion_ratio": 1.0,
+      "resolution_method": "reviewed_occ_strike_adjustment",
+      "notes": "OCC 53848 reduces QQQ strikes by 0.21584 rounded to cents. Root, expiry, put/call, premium multiplier and contract count are unchanged. HSBC November and December holdings print the respective old and adjusted strikes.",
+      "evidence": ["https://infomemo.theocc.com/infomemos?number=53848", "HSBC November/December 2023 USD QQQ March 15 2024 PUT holdings"]
+    },
+    {
+      "from_symbol": "SOXS",
+      "to_symbol": "SOXS1",
+      "asset_type": "option",
+      "currency": "USD",
+      "option_expiry": "2027-01-15",
+      "option_strike": 34.0,
+      "option_type": "CALL",
+      "effective_date": "2026-03-05",
+      "conversion_ratio": 1.0,
+      "resolution_method": "reviewed_occ_contract_adjustment",
+      "notes": "OCC 58364 changes the option root from SOXS to SOXS1 on March 5, 2026. Contract count, strike and premium multiplier remain unchanged; the deliverable becomes five new SOXS shares. This ratio applies to contracts, not underlying shares. TD prints the adjusted root as 5SOXS, already normalized to SOXS1 for this exact expiry, strike and call contract. Other SOXS/SOXS1 generations are excluded.",
+      "evidence": [
+        "https://infomemo.theocc.com/infomemos?number=58364",
+        "Statements/TD Webbroker/Statement_58MRB0_2026-02.pdf: CALL-100 SOXS'27 JA@34",
+        "Statements/TD Webbroker/Statement_58MRB0_2026-03.pdf: CALL-100 5SOXS'27 JA@34"
+      ]
+    },
+    {
+      "from_symbol": "NGT",
+      "to_symbol": "NEM",
+      "asset_type": "equity",
+      "currency": "CAD",
+      "effective_date": "2025-09-25",
+      "conversion_ratio": 1.0,
+      "resolution_method": "reviewed_listing_transition",
+      "notes": "TSX common-share listing delisted at September 24 close; same shares continue as NEM on NYSE. CIBC August holdings print NGT/TSX, September holdings print NEM/US within the CAD section. This dated CAD carrying identity transition does not convert monetary amounts or rename NGT options. December's separate CAD-to-USD transfer retains its printed legs.",
+      "evidence": [
+        "https://www.m-x.ca/f_circulaires_en/123-25_en.pdf",
+        "Statements/CIBC Invest Direct/2025_08_eStatements.pdf: NEWMONT CORPORATION COMMON STOCK (NGT/TSX)",
+        "Statements/CIBC Invest Direct/2025_09_eStatements.pdf: NEWMONT CORPORATION COMMON STOCK (NEM/US) in CAD portfolio"
+      ]
+    }
+  ]
 }

@@ -17,6 +17,7 @@ import duckdb
 
 from .config import DUCKDB_PATH
 from .db import sqlite as sqlite_db
+from .option_splits import option_split_events
 from .quantity import (
     LEGACY_UNDERIVABLE_POSITION_TYPES,
     NON_CASH_TXN_TYPES,
@@ -324,6 +325,18 @@ def _fetch_accounts(conn: sqlite3.Connection, account_ids: list[int]) -> dict[in
     return {int(row["account_id"]): dict(row) for row in rows}
 
 
+def _pricing_symbol_sql(instrument: str = "i", market: str = "market") -> str:
+    """A reused ticker needs an explicit provider mapping for its generation."""
+    return f"""CASE WHEN {market}.provider_symbol IS NOT NULL THEN {market}.provider_symbol
+        WHEN {instrument}.asset_type <> 'option' AND EXISTS (
+            SELECT 1 FROM instruments other_listing
+             WHERE other_listing.symbol = {instrument}.symbol
+               AND other_listing.currency = {instrument}.currency
+               AND other_listing.asset_type = {instrument}.asset_type
+               AND other_listing.instrument_id <> {instrument}.instrument_id
+        ) THEN '' ELSE {instrument}.symbol END"""
+
+
 def _fetch_position_rows(conn: sqlite3.Connection, snapshot_set_ids: list[int]) -> list[dict]:
     if not snapshot_set_ids:
         return []
@@ -335,7 +348,7 @@ def _fetch_position_rows(conn: sqlite3.Connection, snapshot_set_ids: list[int]) 
                ps.avg_cost, ps.book_value, ps.market_price, ps.market_value,
                ps.unrealized_pnl, ps.currency,
                i.instrument_key, COALESCE(i.option_root, i.symbol) AS symbol,
-               COALESCE(market.provider_symbol, i.symbol) AS pricing_symbol,
+               {_pricing_symbol_sql()} AS pricing_symbol,
                i.asset_type, i.option_expiry, i.option_strike, i.option_type,
                geometry.status AS geometry_status,
                (SELECT GROUP_CONCAT(DISTINCT page.page_number)
@@ -398,7 +411,7 @@ def _fetch_initial_positions(
         SELECT ip.account_id, ip.as_of_date, ip.instrument_id, ip.quantity,
                ip.avg_cost, ip.currency, i.instrument_key,
                COALESCE(i.option_root, i.symbol) AS symbol,
-               COALESCE(market.provider_symbol, i.symbol) AS pricing_symbol, i.asset_type,
+               {_pricing_symbol_sql()} AS pricing_symbol, i.asset_type,
                i.option_expiry, i.option_strike, i.option_type
           FROM initial_positions ip
           JOIN instruments i ON i.instrument_id = ip.instrument_id
@@ -458,17 +471,19 @@ def _fetch_transactions(
         SELECT t.transaction_id, t.statement_id, t.evidence_id,
                t.account_id, t.trade_date, t.settle_date,
                t.txn_type, t.instrument_id, t.quantity, t.position_delta,
-               t.net_amount, t.cash_delta, t.cash_effective_date, t.currency,
+               t.net_amount, t.cash_delta, t.cash_effective_date,
+               t.cash_effective_precision, owner.period_start AS owner_period_start,
+               owner.period_end AS owner_period_end, t.currency,
                 i.instrument_key, i.currency AS instrument_currency,
                 COALESCE(i.option_root, i.symbol) AS symbol,
-                COALESCE(market.provider_symbol, i.symbol) AS pricing_symbol, i.asset_type,
+                {_pricing_symbol_sql()} AS pricing_symbol, i.asset_type,
                 i.option_expiry, i.option_strike, i.option_type,
                 tc.conversion_ratio AS ticker_change_ratio,
                 successor.instrument_id AS successor_instrument_id,
                 successor.instrument_key AS successor_instrument_key,
                 successor.currency AS successor_currency,
                 COALESCE(successor.option_root, successor.symbol) AS successor_symbol,
-                COALESCE(successor_market.provider_symbol, successor.symbol)
+                {_pricing_symbol_sql("successor", "successor_market")}
                     AS successor_pricing_symbol,
                 successor.asset_type AS successor_asset_type,
                 successor.option_expiry AS successor_option_expiry,
@@ -483,6 +498,7 @@ def _fetch_transactions(
                      ON page.source_page_id = source_line.source_page_id
                   WHERE evidence_line.evidence_id = t.evidence_id) AS geometry_pages
           FROM transactions t
+          LEFT JOIN statements owner ON owner.statement_id = t.statement_id
           LEFT JOIN instruments i ON i.instrument_id = t.instrument_id
           LEFT JOIN source_evidence_geometry geometry
             ON geometry.evidence_id = t.evidence_id
@@ -500,14 +516,27 @@ def _fetch_transactions(
             ON successor_market.instrument_id = successor.instrument_id
            AND successor_market.provider = 'yahoo'
            AND successor_market.status IN ('candidate','verified','failed')
-         WHERE (t.trade_date <= ? OR COALESCE(t.cash_effective_date, t.trade_date) <= ?)
+         WHERE (
+               t.trade_date <= ?
+               OR (t.cash_effective_precision = 'exact'
+                   AND COALESCE(t.cash_effective_date, t.trade_date) <= ?)
+               OR (t.cash_effective_precision = 'statement_period'
+                   AND owner.period_start <= ?)
+         )
            AND {canonical_sql}
            {account_sql}
          ORDER BY t.trade_date, t.transaction_id
         """,
-        (as_of, as_of, *account_params),
+        (as_of, as_of, as_of, *account_params),
     ).fetchall()
-    return [dict(row) for row in rows]
+    split_events = option_split_events(conn, before=as_of)
+    from .cash_groups import covered_cash_fills
+
+    covered = covered_cash_fills(conn)
+    selected_ids = {int(row["transaction_id"]) for row in rows}
+    return [dict(row, option_split=split_events.get(int(row["transaction_id"])),
+                 cash_covered_by_group=covered.get(int(row["transaction_id"])) in selected_ids)
+            for row in rows]
 
 
 def _fetch_ticker_lineages(
@@ -547,6 +576,33 @@ def _fetch_ticker_lineages(
         for item in chain:
             output[item] = (root_key, symbols)
     return output
+
+
+def _fetch_reviewed_ticker_events(conn, *, as_of: str, account_ids: list[int]) -> list[dict]:
+    """Read curated movements as dated events, without fabricating transactions."""
+    rows = conn.execute(
+        f"""SELECT tc.effective_date AS trade_date, tc.conversion_ratio AS ticker_change_ratio,
+                  old.instrument_id, old.instrument_key, old.currency AS instrument_currency,
+                  new.instrument_id AS successor_instrument_id,
+                  new.instrument_key AS successor_instrument_key,
+                  new.currency AS successor_currency, new.symbol AS successor_symbol,
+                  {_pricing_symbol_sql("new")} AS successor_pricing_symbol,
+                  new.asset_type AS successor_asset_type,
+                  new.option_expiry AS successor_option_expiry,
+                  new.option_strike AS successor_option_strike,
+                  new.option_type AS successor_option_type
+             FROM instrument_ticker_changes tc
+             JOIN instruments old ON old.instrument_id=tc.from_instrument_id
+             JOIN instruments new ON new.instrument_id=tc.to_instrument_id
+             LEFT JOIN instrument_market_symbols market ON market.instrument_id=new.instrument_id
+              AND market.provider='yahoo' AND market.status IN ('candidate','verified','failed')
+            WHERE tc.status='reviewed' AND tc.effective_date<=?
+              AND NOT EXISTS (SELECT 1 FROM instrument_ticker_change_sources source
+                              WHERE source.ticker_change_id=tc.ticker_change_id)
+            ORDER BY tc.effective_date,tc.ticker_change_id""", (as_of,),
+    ).fetchall()
+    return [dict(row, account_id=account_id, currency=row["instrument_currency"])
+            for row in rows for account_id in account_ids]
 
 
 def _fetch_reconciliation_results(
@@ -1148,6 +1204,10 @@ def holdings_at(
             as_of=as_of,
             account_ids=allowed_accounts,
         )
+        transactions.extend(_fetch_reviewed_ticker_events(
+            conn, as_of=as_of, account_ids=allowed_accounts,
+        ))
+        transactions.sort(key=lambda row: (row["trade_date"], row.get("transaction_id", -1)))
         ticker_lineages = _fetch_ticker_lineages(conn)
         position_results, cash_results = _fetch_reconciliation_results(
             conn,
@@ -1259,6 +1319,25 @@ def holdings_at(
     for row in transactions:
         account_id = int(row["account_id"])
         transaction_source_ref = _transaction_source_ref(row)
+        split = row.get("option_split")
+        if split is not None:
+            predecessors = [
+                state for state in position_states.values()
+                if state.account_id == account_id and state.currency == row["currency"]
+                and state.instrument_id == split.predecessor_id
+                and (_state_floor(state) is None or row["trade_date"] > _state_floor(state))
+            ]
+            if len(predecessors) == 1 and split.matches_balance(predecessors[0].quantity):
+                # Reuse the whole-position replacement path on this derived
+                # view only. Persisted primary identity and quantity stay as printed.
+                row = dict(row)
+                for field in ("instrument_id", "instrument_key", "currency", "symbol",
+                              "pricing_symbol", "asset_type", "option_expiry",
+                              "option_strike", "option_type"):
+                    row[f"successor_{field}"] = row[field]
+                row["instrument_id"] = split.predecessor_id
+                row["instrument_key"] = split.predecessor_key
+                row["ticker_change_ratio"] = split.factor
         if row["successor_instrument_id"] is not None and row["trade_date"] <= as_of:
             currency = str(row["instrument_currency"] or row["currency"])
             instrument_key = str(row["instrument_key"])
@@ -1412,6 +1491,47 @@ def holdings_at(
                     state.warnings.add("unresolved_position_transaction")
                     state.incomplete = True
 
+        if row["cash_effective_precision"] == "statement_period":
+            currency = str(row["currency"])
+            owner_period_start = str(row["owner_period_start"] or "")
+            if not owner_period_start or as_of < owner_period_start:
+                continue
+            scope_keys = _scope_candidates_for_cash(
+                cash_states,
+                cash_anchors,
+                account_id=account_id,
+                currency=currency,
+            )
+            if not scope_keys:
+                for state in cash_states.values():
+                    if state.account_id == account_id and state.currency == currency:
+                        state.warnings.add("ambiguous_cash_scope_transaction")
+                        state.incomplete = True
+                continue
+            for scope_key in scope_keys:
+                state_key = (account_id, currency, scope_key)
+                state = cash_states.get(state_key)
+                anchor = cash_anchors.get(state_key)
+                owner_period_end = str(row["owner_period_end"] or "")
+                if anchor is not None and anchor.as_of_date >= owner_period_end:
+                    # The reported closing checkpoint already includes this
+                    # statement-owned row. Never add its amount again.
+                    continue
+                if state is None:
+                    initial = None if anchor is not None else initial_cash.get((account_id, currency))
+                    state = _CashState(
+                        account_id=account_id,
+                        currency=currency,
+                        scope_key=scope_key,
+                        balance=float(initial["balance"]) if initial else 0.0,
+                        anchor=anchor,
+                        initial_date=str(initial["as_of_date"]) if initial else None,
+                    )
+                    cash_states[state_key] = state
+                state.warnings.add("statement_period_cash_timing")
+                state.incomplete = True
+            continue
+
         effective_date = str(row["cash_effective_date"] or row["trade_date"])
         if effective_date > as_of or row["txn_type"] in NON_CASH_TXN_TYPES:
             continue
@@ -1450,6 +1570,10 @@ def holdings_at(
             if floor is not None and effective_date <= floor:
                 continue
             if value is None:
+                if row.get("cash_covered_by_group"):
+                    if transaction_source_ref is not None:
+                        state.movement_source_refs.append(transaction_source_ref)
+                    continue
                 state.warnings.add("missing_cash_delta")
                 state.incomplete = True
                 continue

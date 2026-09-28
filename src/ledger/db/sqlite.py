@@ -18,7 +18,7 @@ from ..identity import (
 from ..quantity import normalized_position_delta
 
 _SCHEMA = Path(__file__).with_name("schema.sql").read_text(encoding="utf-8")
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 15
 
 
 def connect(path: Path | str = SQLITE_PATH) -> sqlite3.Connection:
@@ -352,6 +352,13 @@ def _migrate_instruments(conn: sqlite3.Connection) -> None:
     keepers: dict[str, int] = {}
     keys: dict[int, str] = {}
     for row in rows:
+        security_key = None
+        if not row["symbol"] and "security_id" in row.keys() and row["security_id"]:
+            security = conn.execute(
+                "SELECT security_key FROM securities WHERE security_id=?",
+                (row["security_id"],),
+            ).fetchone()
+            security_key = security[0] if security else None
         key = canonical_instrument_key(
             asset_type=row["asset_type"],
             symbol=row["symbol"],
@@ -361,6 +368,9 @@ def _migrate_instruments(conn: sqlite3.Connection) -> None:
             option_strike=row["option_strike"],
             option_type=row["option_type"],
             option_multiplier=row["option_multiplier"] or 100,
+            security_key=security_key,
+            listing_start_date=(row["listing_start_date"]
+                                if "listing_start_date" in row.keys() else None),
         )
         keys[row["instrument_id"]] = key
         keeper_id = keepers.setdefault(key, row["instrument_id"])
@@ -664,6 +674,12 @@ def _migrate_transactions(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE transactions ADD COLUMN cash_delta REAL")
     if "cash_effective_date" not in columns:
         conn.execute("ALTER TABLE transactions ADD COLUMN cash_effective_date TEXT")
+    if "cash_effective_precision" not in columns:
+        conn.execute(
+            "ALTER TABLE transactions ADD COLUMN cash_effective_precision TEXT "
+            "NOT NULL DEFAULT 'exact' CHECK "
+            "(cash_effective_precision IN ('exact','statement_period'))"
+        )
     if "resolution_method" not in columns:
         conn.execute("ALTER TABLE transactions ADD COLUMN resolution_method TEXT")
     if "resolution_confidence" not in columns:
@@ -965,8 +981,16 @@ def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
 
 
 def _migrate_existing_schema(conn: sqlite3.Connection) -> None:
+    if "listing_start_date" not in _table_columns(conn, "instruments"):
+        conn.execute("ALTER TABLE instruments ADD COLUMN listing_start_date TEXT")
     if "notes" not in _table_columns(conn, "initial_cash"):
         conn.execute("ALTER TABLE initial_cash ADD COLUMN notes TEXT")
+    if "cash_effective_precision" not in _table_columns(conn, "transactions"):
+        conn.execute(
+            "ALTER TABLE transactions ADD COLUMN cash_effective_precision TEXT "
+            "NOT NULL DEFAULT 'exact' CHECK "
+            "(cash_effective_precision IN ('exact','statement_period'))"
+        )
     if "security_description" not in _table_columns(conn, "position_snapshots"):
         conn.execute(
             "ALTER TABLE position_snapshots ADD COLUMN security_description TEXT"
@@ -1933,8 +1957,13 @@ def upsert_instrument(
     security_name: str | None = None,
     journalable: bool = False,
     market_symbol: str | None = None,
+    listing_start_date: str | None = None,
 ) -> int:
     validate_ledger_currency(currency)
+    if listing_start_date is not None:
+        validate_iso_date(listing_start_date)
+        if asset_type == "option":
+            raise ValueError("option identity uses contract terms, not listing generations")
     if option_expiry is not None:
         validate_iso_date(option_expiry)
     canonical = _canonical_symbol_for(
@@ -1959,6 +1988,8 @@ def upsert_instrument(
         option_strike=option_strike,
         option_type=option_type,
         option_multiplier=option_multiplier,
+        security_key=security_key,
+        listing_start_date=listing_start_date,
     )
     security_id = None
     if security_key is not None:
@@ -1978,8 +2009,8 @@ def upsert_instrument(
         INSERT INTO instruments
             (instrument_key, security_id, asset_type, symbol, currency, exchange, name,
              option_root, option_expiry, option_strike, option_type,
-             option_multiplier, resolution_method, resolution_confidence)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+             option_multiplier, resolution_method, resolution_confidence, listing_start_date)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(instrument_key)
         DO UPDATE SET
             security_id = COALESCE(excluded.security_id, instruments.security_id),
@@ -1996,7 +2027,7 @@ def upsert_instrument(
         (
             instrument_key, security_id, asset_type, symbol, currency, exchange, name,
             option_root, option_expiry, option_strike, option_type, option_multiplier,
-            resolution_method, resolution_confidence,
+            resolution_method, resolution_confidence, listing_start_date,
         ),
     )
     instrument_id = int(cur.fetchone()[0])

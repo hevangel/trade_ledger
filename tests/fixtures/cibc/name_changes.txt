@@ -1,0 +1,28 @@
+# Synthetic fixture: the 2025 Investor's Edge resulting-name-change verb
+# ("Rslt nm ch"). CIBC prints one row per identity on the same day — the old
+# name with a negative quantity, the new name with the matching positive
+# quantity — with blank price/amount cells and a SURRENDERED/RESULT note
+# line under each row. Mirrors the printed grammar of the May 2025 Barrick
+# (GOLD->B) and Osisko (->OR) activity rows; issuer names are synthetic.
+# No real customer data.
+Investor's Edge Investment Account
+Account # 555-77777
+May 1-May 30, 2025
+(previous statement April 30, 2025)
+
+Account Activity — Canadian Dollars
+May 1 — Opening cash balance — — $1,000.00
+May 14 Rslt nm ch SAMPLE GOLD ROYALTIES LTD -3,500 — —
+COM SURRENDERED - NAME CHANGE
+May 14 Rslt nm ch SAMPLE ROYALTIES INC 3,500 — —
+COM RESULT OF NAME CHANGE
+May 30 — Closing cash balance — — $1,000.00
+055555 account # 555-77777 page 1 of 1
+
+Account Activity — U.S. Dollars
+May 1 — Opening cash balance — — $2,000.00
+May 9 Rslt nm ch SAMPLE MINING CORP 2,000 — —
+COM RESULT OF NAME CHANGE
+May 9 Rslt nm ch SAMPLE GOLD CORP -2,000 — —
+SURRENDERED - NAME CHANGE
+May 30 — Closing cash balance — — $2,000.00

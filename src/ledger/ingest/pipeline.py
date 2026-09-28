@@ -441,6 +441,7 @@ def _write_statement(
                 security_name=i.security_name,
                 journalable=i.journalable,
                 market_symbol=i.market_symbol,
+                listing_start_date=i.listing_start_date,
             )
         related_instr_id = None
         if t.related_instrument is not None:
@@ -465,6 +466,7 @@ def _write_statement(
                 security_name=related.security_name,
                 journalable=related.journalable,
                 market_symbol=related.market_symbol,
+                listing_start_date=related.listing_start_date,
             )
         position_effect = (
             t.position_delta
@@ -477,22 +479,34 @@ def _write_statement(
             (account_id, statement_id, source_file_id, ingestion_run_id,
              evidence_id, trade_date, settle_date, txn_type, instrument_id,
              quantity, position_delta, price, gross_amount, commission,
-             other_fees, net_amount, cash_delta, cash_effective_date, currency,
+             other_fees, net_amount, cash_delta, cash_effective_date,
+             cash_effective_precision, currency,
              tax_country, tax_rate, description, raw_line, parser_confidence,
              resolution_method, resolution_confidence, resolution_evidence_id)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             RETURNING transaction_id""",
             (
                 acct_id, statement_id, source_file_id, run_id, evidence_id,
                 t.trade_date, t.settle_date, t.txn_type, instr_id, t.quantity,
                 position_effect, t.price, t.gross_amount, t.commission,
                 t.other_fees, t.net_amount, cash_effect,
-                t.cash_effective_date or t.settle_date or t.trade_date,
+                (
+                    None if t.cash_effective_precision == "statement_period"
+                    else t.cash_effective_date or t.settle_date or t.trade_date
+                ),
+                t.cash_effective_precision,
                 t.currency, t.tax_country, t.tax_rate, t.description,
                 t.raw_line, t.parser_confidence, t.resolution_method,
                 t.resolution_confidence, resolution_evidence_id,
             ),
         ).fetchone()[0])
+        if t.cash_group_reference is not None:
+            if not t.cash_group_evidence:
+                raise ValueError("cash group requires printed order evidence")
+            conn.execute(
+                "INSERT INTO transaction_cash_groups VALUES (?, ?, ?)",
+                (transaction_id, t.cash_group_reference, t.cash_group_evidence),
+            )
         if related_instr_id is not None:
             if instr_id is None or t.txn_type != "name_change":
                 raise ValueError("related instrument requires a resolved name-change source")
@@ -537,6 +551,7 @@ def _write_statement(
             security_name=i.security_name,
             journalable=i.journalable,
             market_symbol=i.market_symbol,
+            listing_start_date=i.listing_start_date,
         )
         conn.execute(
             """INSERT INTO position_snapshots

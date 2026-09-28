@@ -8,11 +8,14 @@ import { usePortfolio } from "../portfolio";
 import { SmartSelect } from "../SmartSelect";
 import { plotlyTheme } from "../theme";
 import { useI18n } from "../i18n";
+import { Link } from "react-router-dom";
+import { accountScope } from "../accountScope";
+import { QueryStatus } from "../QueryStatus";
 
 type View = "rrg" | "treemap" | "correlation" | "assets";
 type TreemapGroupBy = "account" | "asset_type" | "sector";
 type TreemapPeriod = "1d" | "1w" | "1m" | "3m" | "6m" | "1y" | "ytd";
-type SparkWindow = "1w" | "1mo" | "3mo" | "1y" | "3y";
+type SparkWindow = "1mo" | "3mo" | "6mo" | "1y" | "3y" | "5y" | "10y";
 type TreemapRow = {
   account_id: number;
   account_number: string;
@@ -199,17 +202,7 @@ export default function Viz() {
   }, [portfolioScoped, scopedAccounts]);
 
   const acctFilter = useMemo(() => {
-    if (accountIds.length > 0) return accountIds.map((x) => parseInt(x, 10));
-    let ids = activeAccountIds.length > 0 && !showAllAccounts
-      ? activeAccountIds
-      : accounts.map((a) => a.account_id);
-    if (institutions.length > 0) {
-      const allowed = new Set(institutions);
-      ids = ids.filter((id) => allowed.has(accounts.find((a) => a.account_id === id)?.institution_code || ""));
-    }
-    if (ids.length === 0) return undefined;
-    if (institutions.length === 0 && ids.length === accounts.length) return undefined;
-    return ids;
+    return accountScope(accounts, activeAccountIds, accountIds, institutions, showAllAccounts).ids.map(Number);
   }, [accountIds, activeAccountIds, showAllAccounts, accounts, institutions]);
 
   const sectorQ = useQuery({
@@ -234,15 +227,17 @@ export default function Viz() {
   });
 
   const [assetsEnd, setAssetsEnd] = useState<string>("");
+  const [assetsWindow, setAssetsWindow] = useState<SparkWindow>("1mo");
   const effectiveAssetsEnd = assetsEnd || todayISO();
   const assetsQ = useQuery({
-    queryKey: ["assets", effectiveAssetsEnd, acctFilter],
-    queryFn: () => api.vizAssets({ month_end: effectiveAssetsEnd, account_id: acctFilter }),
+    queryKey: ["assets", effectiveAssetsEnd, assetsWindow, acctFilter],
+    queryFn: () => api.vizAssets({ month_end: effectiveAssetsEnd, account_id: acctFilter, window: assetsWindow }),
     enabled: view === "assets",
   });
 
   return (
     <>
+      <QueryStatus query={view === "treemap" ? sectorQ : view === "correlation" ? corrQ : view === "assets" ? assetsQ : rrgQ} />
       <div className="filters">
         {(["rrg", "treemap", "correlation", "assets"] as View[]).map((v) =>
           <button key={v} className={v === view ? "active" : ""} onClick={() => setView(v)}>{t(`viz.${v}`)}</button>
@@ -300,6 +295,7 @@ export default function Viz() {
 
       {view === "assets" && (
         <AssetsView end={effectiveAssetsEnd} setEnd={setAssetsEnd}
+                    window_={assetsWindow} setWindow={setAssetsWindow}
                     actualDate={assetsQ.data?.as_of_date}
                     priceDataThrough={assetsQ.data?.price_data_through}
                     rows={assetsQ.data?.rows ?? []}
@@ -313,7 +309,7 @@ export default function Viz() {
 // shade intensity encode the window's profit/loss direction and magnitude.
 const SPARK_W = 92;
 const SPARK_H = 24;
-const SPARK_PCT_REF: Record<SparkWindow, number> = { "1w": 5, "1mo": 10, "3mo": 20, "1y": 40, "3y": 80 };
+const SPARK_PCT_REF: Record<SparkWindow, number> = { "1mo": 10, "3mo": 20, "6mo": 30, "1y": 40, "3y": 80, "5y": 120, "10y": 200 };
 
 function Sparkline({ points, pct, window: win }: { points: number[]; pct: number | null; window: SparkWindow }) {
   if (!points || points.length < 2 || pct == null || !Number.isFinite(pct)) {
@@ -342,7 +338,7 @@ function Sparkline({ points, pct, window: win }: { points: number[]; pct: number
   );
 }
 
-const ASSET_SPARKS: SparkWindow[] = ["1w", "1mo", "3mo", "1y", "3y"];
+const ASSET_WINDOWS: SparkWindow[] = ["1mo", "3mo", "6mo", "1y", "3y", "5y", "10y"];
 
 function fmtMoney(v: number | null | undefined, ccy: string | null): string {
   if (v == null || !Number.isFinite(v)) return "—";
@@ -353,7 +349,7 @@ function fmtMoney(v: number | null | undefined, ccy: string | null): string {
   return `${prefix}${v.toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
 }
 
-type AssetSortKey = "symbol" | "price" | "market_cap" | "market_value" | "hv_30d" | "iv" | `spark:${SparkWindow}`;
+type AssetSortKey = "symbol" | "price" | "market_cap" | "market_value" | "hv_30d" | "iv" | "spark" | `pct:${SparkWindow}`;
 type AssetSort = { key: AssetSortKey; dir: 1 | -1 };
 
 function assetSortValue(r: AssetRow, key: AssetSortKey): number | string | null {
@@ -363,20 +359,25 @@ function assetSortValue(r: AssetRow, key: AssetSortKey): number | string | null 
     const v = key === "market_cap" ? r.market_cap : r.market_value;
     return v == null || !Number.isFinite(v) ? null : v;
   }
-  if (key.startsWith("spark:")) return r.sparks?.[key.slice(6) as SparkWindow]?.pct ?? null;
+  if (key === "spark") return r.spark?.pct ?? null;
+  if (key.startsWith("pct:")) return r.pcts?.[key.slice(4) as SparkWindow] ?? null;
   const v = r[key as "price" | "hv_30d" | "iv"];
   return v == null || !Number.isFinite(v) ? null : v;
 }
 
-function AssetsView({ end, setEnd, actualDate, priceDataThrough, rows, loading }: {
+function AssetsView({ end, setEnd, window_, setWindow, actualDate, priceDataThrough, rows, loading }: {
   end: string;
   setEnd: (s: string) => void;
+  window_: SparkWindow;
+  setWindow: (w: SparkWindow) => void;
   actualDate: string | null | undefined;
   priceDataThrough: string | null | undefined;
   rows: AssetRow[];
   loading: boolean;
 }) {
   const { t } = useI18n();
+  // Full names (ticker + company + accounts) vs ticker-only rows.
+  const [showNames, setShowNames] = useState(true);
   // Default: biggest positions first (the Value column is hidden but the
   // sort still reflects exposure until a header is clicked).
   const [sort, setSort] = useState<AssetSort>({ key: "market_value", dir: -1 });
@@ -414,9 +415,13 @@ function AssetsView({ end, setEnd, actualDate, priceDataThrough, rows, loading }
   return (
     <div className="card">
       <div className="filters">
-        <h3 style={{ marginRight: 12 }}>{t("viz.assets")}</h3>
         <label>{t("viz.as_of")}:&nbsp;
           <input type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
+        </label>
+        <label>{t("viz.window")}:&nbsp;
+          <select value={window_} onChange={(e) => setWindow(e.target.value as SparkWindow)}>
+            {ASSET_WINDOWS.map((w) => <option key={w} value={w}>{w}</option>)}
+          </select>
         </label>
         {actualDate && <span className="tag">{t("viz.table_as_of").replace("{date}", actualDate)}</span>}
         {priceDataThrough && <span className="tag">{t("viz.price_data_through").replace("{date}", priceDataThrough)}</span>}
@@ -426,21 +431,40 @@ function AssetsView({ end, setEnd, actualDate, priceDataThrough, rows, loading }
         <table className="assets-table">
           <thead>
             <tr>
-              {header("symbol", t("col.symbol"))}
+              <th className={`sortable${sort.key === "symbol" ? " active" : ""}`}
+                  title={t("common.sort_hint")}
+                  aria-sort={sort.key === "symbol" ? (sort.dir === 1 ? "ascending" : "descending") : "none"}
+                  onClick={() => setSort((s) => (
+                    s.key === "symbol" ? { key: "symbol", dir: s.dir === 1 ? -1 : 1 } : { key: "symbol", dir: 1 }
+                  ))}>
+                {t("col.symbol")}
+                <button type="button"
+                        className={`hdr-btn${showNames ? "" : " active"}`}
+                        title={t("viz.toggle_names")}
+                        onClick={(e) => { e.stopPropagation(); setShowNames((v) => !v); }}>
+                  Aa
+                </button>
+              </th>
               {header("price", t("col.price"), true)}
               {header("market_cap", t("col.mktcap"), true)}
               {header("hv_30d", t("col.hv"), true)}
               {header("iv", t("col.iv"), true)}
-              {ASSET_SPARKS.map((w) => header(`spark:${w}`, w.toUpperCase(), true))}
+              {header("spark", window_.toUpperCase(), true)}
+              {ASSET_WINDOWS.map((w) => header(`pct:${w}`, w.toUpperCase(), true))}
             </tr>
           </thead>
           <tbody>
             {sorted.map((r) => (
               <tr key={`${r.symbol}-${r.currency}`}>
                 <td>
-                  <span className="asset-sym">{r.symbol}</span>
-                  {r.name && <span className="asset-name">{r.name}</span>}
-                  <span className="asset-accounts" title={r.accounts.join(", ")}>{r.accounts.join(", ")}</span>
+                  <Link className="asset-sym" to={`/research/${encodeURIComponent(r.symbol)}`}
+                        title={t("nav.research")}>{r.symbol}</Link>
+                  {showNames && (
+                    <>
+                      {r.name && <span className="asset-name">{r.name}</span>}
+                      <span className="asset-accounts" title={r.accounts.join(", ")}>{r.accounts.join(", ")}</span>
+                    </>
+                  )}
                 </td>
                 <td className={`num${r.price_source === "broker" ? " broker-price" : ""}`}
                     title={r.price_source === "broker" ? t("viz.broker_price_hint") : r.price_date || undefined}>
@@ -451,15 +475,21 @@ function AssetsView({ end, setEnd, actualDate, priceDataThrough, rows, loading }
                 <td className="num" title={r.iv_date || undefined}>
                   {r.iv == null ? "—" : `${r.iv.toFixed(1)}%`}
                 </td>
-                {ASSET_SPARKS.map((w) => (
-                  <td key={w} className="num">
-                    <Sparkline points={r.sparks?.[w]?.points ?? []} pct={r.sparks?.[w]?.pct ?? null} window={w} />
-                  </td>
-                ))}
+                <td className="num">
+                  <Sparkline points={r.spark?.points ?? []} pct={r.spark?.pct ?? null} window={window_} />
+                </td>
+                {ASSET_WINDOWS.map((w) => {
+                  const pct = r.pcts?.[w];
+                  return (
+                    <td key={w} className="num" style={{ color: pct == null ? undefined : performanceColor(pct) }}>
+                      {pct == null ? "—" : `${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`}
+                    </td>
+                  );
+                })}
               </tr>
             ))}
             {rows.length === 0 && !loading && (
-              <tr><td colSpan={5 + ASSET_SPARKS.length}>{t("common.no_data")}</td></tr>
+              <tr><td colSpan={6 + ASSET_WINDOWS.length}>{t("common.no_data")}</td></tr>
             )}
           </tbody>
         </table>
@@ -611,7 +641,7 @@ function Treemap({ monthEnd, setMonthEnd, period, setPeriod, displayCcy, setDisp
             <option value="ytd">YTD</option>
           </select>
         </label>
-        <span className="filters" style={{ gap: 0 }}>
+        <span className="segmented-control" role="group" aria-label="Display currency">
           {(["CAD", "USD"] as const).map((ccy) => (
             <button key={ccy} className={ccy === displayCcy ? "active" : ""}
                     onClick={() => setDisplayCcy(ccy)}>{ccy}</button>

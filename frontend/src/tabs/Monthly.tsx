@@ -6,6 +6,7 @@ import { SourceLink } from "../SourceLink";
 import { usePortfolio } from "../portfolio";
 import { SmartFilterIcon } from "../SmartSelect";
 import { useI18n } from "../i18n";
+import { combinedFrom } from "../valuation";
 
 type SnapshotLabel = { date: string; label: string; year: string };
 
@@ -243,22 +244,29 @@ export default function Monthly() {
   const [instFilter, setInstFilter] = useState<string[]>([]);
   const [acctFilter, setAcctFilter] = useState<string[]>([]);
   const [hideZero, setHideZero] = useState(true);
-  const [yahooExport, setYahooExport] = useState<{ busy: boolean; skipped: string[]; error: boolean }>(
-    { busy: false, skipped: [], error: false },
+  const [yahooExport, setYahooExport] = useState<{ busy: boolean; skipped: string[]; skippedCount: number; error: boolean }>(
+    { busy: false, skipped: [], skippedCount: 0, error: false },
   );
+  const translatedYahooSkips = yahooExport.skipped.map((entry) => {
+    const match = entry.match(/^(.*) \((no Yahoo mapping|unsupported non-positive quantity|incomplete holding)\)$/);
+    if (!match) return entry;
+    const key = match[2] === "no Yahoo mapping" ? "monthly.yahoo_skip.no_mapping" :
+      match[2] === "incomplete holding" ? "monthly.yahoo_skip.incomplete" : "monthly.yahoo_skip.non_positive";
+    return `${match[1]} (${t(key)})`;
+  });
   const [sortCol, setSortCol] = useState<Col>("market_value");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
 
   async function exportYahooCsv() {
-    setYahooExport({ busy: true, skipped: [], error: false });
+    setYahooExport({ busy: true, skipped: [], skippedCount: 0, error: false });
     try {
-      const { skipped } = await api.exportYahooCsv({
+      const { skipped, skippedCount } = await api.exportYahooCsv({
         month_end: effectiveB || undefined,
         account_id: activeAccountIds.length > 0 ? activeAccountIds : undefined,
       });
-      setYahooExport({ busy: false, skipped, error: false });
+      setYahooExport({ busy: false, skipped, skippedCount, error: false });
     } catch {
-      setYahooExport({ busy: false, skipped: [], error: true });
+      setYahooExport({ busy: false, skipped: [], skippedCount: 0, error: true });
     }
   }
 
@@ -338,33 +346,31 @@ export default function Monthly() {
   }, [allRows]);
 
   const totalsByCurrency: Record<string, number> = {};
+  const incomplete = new Set(filtered.filter(r => r.market_value == null || r.holding_state === "incomplete" || r.price_status === "stale_checkpoint" || r.quality_warnings.some(w => w !== "reconciliation_unavailable")).map(r => r.currency));
   for (const r of filtered) {
     totalsByCurrency[r.currency] = (totalsByCurrency[r.currency] || 0) + (r.market_value || 0);
   }
   // Same-scope totals for the comparison snapshot (only fetched when comparing).
   const totalsAByCurrency: Record<string, number> = {};
+  const incompleteA = new Set(applyFilters(snapAQ.data?.rows ?? []).filter(r => r.market_value == null || r.holding_state === "incomplete" || r.price_status === "stale_checkpoint" || r.quality_warnings.some(w => w !== "reconciliation_unavailable")).map(r => r.currency));
   for (const r of applyFilters(snapAQ.data?.rows ?? [])) {
     totalsAByCurrency[r.currency] = (totalsAByCurrency[r.currency] || 0) + (r.market_value || 0);
   }
   const comparing = effectiveA !== effectiveB;
 
-  function combinedFrom(nativeTotals: Record<string, number>, fx?: { usd_cad?: number; cad_usd?: number }) {
-    const out: { CAD?: number; USD?: number } = {};
-    if (Object.keys(nativeTotals).length > 0) {
-      const cad = nativeTotals.CAD || 0;
-      const usd = nativeTotals.USD || 0;
-      if (usd === 0 || fx?.usd_cad !== undefined) out.CAD = cad + usd * (fx?.usd_cad || 0);
-      if (cad === 0 || fx?.cad_usd !== undefined) out.USD = usd + cad * (fx?.cad_usd || 0);
-    }
-    return out;
-  }
   const snapshotTotals = snapQ.data?.totals;
+  for (const [currency, coverage] of Object.entries(snapshotTotals?.coverage ?? {})) {
+    if (coverage.reasons.includes("incomplete_scope")) incomplete.add(currency);
+  }
+  for (const [currency, coverage] of Object.entries(snapAQ.data?.totals?.coverage ?? {})) {
+    if (coverage.reasons.includes("incomplete_scope")) incompleteA.add(currency);
+  }
   const fxTotals = snapshotTotals?.combined;
-  const combinedTotals = combinedFrom(totalsByCurrency, fxTotals);
-  const combinedTotalsA = combinedFrom(totalsAByCurrency, snapAQ.data?.totals?.combined);
+  const combinedTotals = incomplete.size ? {} : combinedFrom(totalsByCurrency, fxTotals);
+  const combinedTotalsA = incompleteA.size ? {} : combinedFrom(totalsAByCurrency, snapAQ.data?.totals?.combined);
   const needsFxForCombined = (
-    (totalsByCurrency.CAD || 0) > 0
-    && (totalsByCurrency.USD || 0) > 0
+    Object.keys(totalsByCurrency).length > 0
+    && !incomplete.size
     && combinedTotals.CAD === undefined
     && combinedTotals.USD === undefined
   );
@@ -439,8 +445,8 @@ export default function Monthly() {
       {!yahooExport.error && yahooExport.skipped.length > 0 && (
         <p className="muted" style={{ margin: "0 0 8px" }}>
           {interpolate(t("monthly.export_yahoo_skipped"), {
-            count: String(yahooExport.skipped.length),
-            symbols: yahooExport.skipped.join(", "),
+            count: String(yahooExport.skippedCount),
+            symbols: translatedYahooSkips.join(", "),
           })}
         </p>
       )}
@@ -451,11 +457,15 @@ export default function Monthly() {
       )}
 
       <div className="card">
+        {snapQ.isLoading && <p role="status">{t("investor.loading")}</p>}
+        {snapQ.isError && <p role="alert">{t("investor.error")}</p>}
+        {!snapQ.isLoading && !snapQ.isError && !filtered.length && <p>{t("investor.empty")}</p>}
         <div className="kv">
+          {Array.from(incomplete).filter(c => totalsByCurrency[c] === undefined).map(c => <span key={c}>{c}: {t("investor.partial")} —</span>)}
           {Object.entries(totalsByCurrency).map(([c, v]) => (
             <span key={c} className="total-with-diff">
-              <span className="tag accent"><strong>{c}</strong>&nbsp;{fmtNum(v)}</span>
-              {comparing && (
+              <span className="tag accent"><strong>{c}</strong>&nbsp;{fmtNum(v)} {incomplete.has(c) && t("investor.partial")}</span>
+              {comparing && !incomplete.has(c) && !incompleteA.has(c) && totalsAByCurrency[c] !== undefined && (
                 <DiffValue value={v - (totalsAByCurrency[c] || 0)} />
               )}
             </span>
@@ -480,6 +490,12 @@ export default function Monthly() {
             <span className="tag muted">{t("monthly.fx_unavailable")}</span>
           )}
         </div>
+        {combinedTotals.CAD !== undefined && fxTotals?.usd_cad != null && (
+          <p className="muted">{interpolate(t("monthly.fx_usd_cad"), {rate: fxTotals.usd_cad.toFixed(4)})} · {interpolate(t("monthly.fx_date"), {date: fxTotals.cad_fx_date ?? "—"})}</p>
+        )}
+        {combinedTotals.USD !== undefined && fxTotals?.cad_usd != null && (
+          <p className="muted">{interpolate(t("monthly.fx_cad_usd"), {rate: fxTotals.cad_usd.toFixed(4)})} · {interpolate(t("monthly.fx_date"), {date: fxTotals.usd_fx_date ?? "—"})}</p>
+        )}
       </div>
 
       <div className="card monthly-table-wrap">

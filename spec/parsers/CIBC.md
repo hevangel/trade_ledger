@@ -1,7 +1,161 @@
 # CIBC parser
 
 Implementation: `src/ledger/parsers/cibc.py`, parser name `cibc`, current
-version `2.9.0`.
+version `2.9.17`.
+
+## Dated Newmont common-share listing (2.9.17)
+
+MX circular [123-25](https://www.m-x.ca/f_circulaires_en/123-25_en.pdf)
+confirms the TSX delisting at September 24, 2025 close, with the same common
+shares continuing as NEM on NYSE. CIBC August prints `(NGT/TSX)`; September
+prints `(NEM/US)` in the CAD section. A reviewed September 25 listing
+transition preserves the two dated identities and the CAD amounts. Name-only
+Newmont common-share activity uses its transaction date: CAD rows after the
+transition use NEM, earlier rows use NGT. Explicit printed symbols and option
+roots take precedence. December's separate currency transfer keeps both
+printed quantities and native currencies; it is not the listing transition.
+
+## Repeated distribution-notice date fragment (2.9.16)
+
+May/June 2022 TFSA PDFs duplicate `May 6, 2022 to` near the page header.
+Ignore that bare fragment only when the same page contains the exact date
+within an explicit Return of Capital book-value adjustment notice. Recognize
+the notice wording with Return of Capital and Phantom (non-cash) distributions,
+including the printed `onn` typo. The note is not activity and does not supply
+a new transaction amount; unsupported standalone date fragments remain visible.
+
+## May 2022 damaged Lumen expirations (2.9.15)
+
+Three May 24 activity rows print `PUT LU /20/22` with strikes 10.50, 10,
+and 11 and expiration quantities 20, 20, and 12. The preceding April
+holdings print the corresponding `PUT LUMN MAY 20 2022` contracts at those
+strikes and negative quantities. Those exact account, date, strike, and
+quantity matches support recovering the dropped `LUMN MAY` text for these
+three rows only; unmatched damaged labels remain quarantined.
+
+## Woodside stock distribution (2.9.14)
+
+The June 2022 USD activity prints `Stock Dist` for 433 Woodside ADR shares,
+blank cash cells, and `SPINOFF ON 1200 SHS` with BHP named below. The same
+statement's holdings print 433 Woodside ADR shares with `(WDS/US)`. The parser
+records the printed 433-share spinoff credit on WDS, with no invented BHP
+debit or cash value. The adjacent cash-in-lieu and fee rows retain their
+amounts; their ratio, fee, and record/pay-date lines stay attached as notes.
+
+## DBA ETF classification (2.9.13)
+
+The August–November 2022 USD holdings print `INVESCO DB MULTI SECTOR`,
+continue through `AGRICULTURE FUND`, and end with `(DBA/US)`. Although the
+name contains `FUND`, this printed listing and the reviewed name catalog both
+identify the DBA ETF. The parser preserves the ETF type when those two
+identities agree, so the complete holding is staged rather than quarantined.
+
+## QQQ option name continuation (2.9.12)
+
+The August–October 2022 Investor's Edge options print `INVESCO QQQ TRUST
+SERIES 1` directly under the QQQ contract row, both in holdings and activity.
+The `1` belongs to the trust name; the line has no position or cash columns.
+It stays attached to the preceding contract rather than quarantining as an
+independent row. The separate DLR `ETF UNIT NEW NO PAR DEC 2014` note and
+the wrapped DBA fund name/code are also retained by the current parser when
+these monthly sources are re-extracted.
+
+## Cash-only TFSA contributions (2.9.11)
+
+The September 2021 TFSA prints two `Contrib REGULAR CONTRIBUTIO` rows with
+blank quantity and price cells and C$14,000/C$60,000 cash amounts. Its monthly
+contribution summary prints C$74,000. These exact positive, cash-only rows are
+deposits with no security identity. `Contrib TRANSFER TO/FROM` rows remain
+account transfers with their printed directions and amounts.
+
+## Merger surrender identity (2.9.9)
+
+The December 2023 `NOVA RTY CORP` merger surrender prints `COM SHRS
+SURRENDERED - MERGER` below the quantity. The event label stays in the full
+transaction description, while identity matching uses the printed name and
+`COM` share class. The preceding monthly holdings print `(NOVR/CDNX)` for the
+same name and class, so the surrender resolves to that account holding. The
+received Metalla shares remain a separate printed merger leg. The statement
+prints signed quantities on both legs, paired with `SHRS SURRENDERED - MERGER`
+and `SHRS RECEIVED THRU MERGER`; those exact sign/label combinations set their
+position deltas. Generic merger rows still have no inferred delta.
+
+## Damaged February 2023 font and page furniture (2.9.8)
+
+The February 2023 Investor's Edge PDF uses distinct text-layer glyphs for
+printed negative signs (`–` before a numeric cell), blank cells (`ð`), and
+book-value footnotes (`â` directly after a number). The parser normalizes
+these only in those numeric contexts. The statement also inserts `!` inside
+three portfolio section headings; the exact headings are recognized after
+removing those marks, including when deciding whether a line can continue a
+security name. Starred printer/HRI code pairs and six-digit job numbers
+immediately after a printed account/page footer are page furniture. The source
+spot-check recovered 11 option holdings with their printed negative values
+and left no quarantined February rows. Missing prior checkpoints still remain
+reviewable; no opening positions are inferred from the February snapshot.
+
+## Transfer, dividend and footer continuations (2.9.7)
+
+Broker transfer-lane notes (`TFR TO/FR TYPE`), option-trade exchange rates,
+and short-dividend charge/record/pay notes are attached to their dated rows.
+The transfer lane is retained as evidence while the security name is resolved
+without that lane. The annual auditor message is fixed disclosure prose in the
+portfolio area. The July 2023 `GROWT` fund-name truncation is normalized only
+for the account/currency holdings-name match; its reinvestment note supplies
+share units rather than cash. The June 2023 International Paper delivery and
+sale name the same `IP` root in their printed put-option notes. Both remain in
+USD. Reingestion also applies the earlier reinvestment and ETF legal-name
+continuation repairs to the May–July 2023 sources.
+
+## Damaged Lumen option labels (2.9.6)
+
+The March and April 2022 Investor's Edge activity lines visually lose the
+middle of the LUMN root and the three-letter expiry month, printing forms such
+as `PUT LU /14/22 10`. The March and April PDFs also print complete matching
+LUMN contracts in their holdings tables: April 1/14 and May 20 expiries,
+including strikes and quantities. The March 18 sale and March 21 expiration
+share the same printed partial contract and issuer; an expiry after March 21
+would contradict the explicit expiration. The parser repairs only the nine
+reviewed period/date/strike/quantity signatures when the next printed line
+identifies Lumen Technologies. It preserves the damaged activity line in
+`raw_line`; all other incomplete labels stay quarantined. The `OPEN CONTRACT`
+continuation also determines whether a sold option opened or closed the
+position, instead of classifying before reading that continuation.
+
+## Guarded disclosure and footer consumption (2.9.2)
+
+Year-end return-of-capital tax/book disclosures may place a share-class line
+between the dated all-dash owner and `RTN OF CAPITAL YEAREND` / `VALUE` lines.
+The parser consumes the complete bounded adjacent block as annotation furniture. It
+does not emit a transaction or treat `VALUE` as cash. An incomplete block or
+orphan numeric note remains quarantined, while a return-of-capital row with a
+printed amount remains an adjustment with that amount.
+
+Legacy printer job codes are furniture only inside the bounded cluster that
+also prints the matching starred HRI protection-fund code. A standalone
+six-digit line remains unknown numeric evidence. Fixed address and legal footer
+prose are also excluded from activity rows.
+
+## Review-queue repairs (2.9.1)
+
+The printed `Disclosures` heading ends the portfolio table; legal columns below
+it never become holdings. Recognized book-cost adjustment prose is likewise
+excluded. Negative equity quantity/book columns may touch at `-$`, as in the
+already-supported option layout. Wrapped ETF product names may contain duration
+numbers, and `VALUE` continuation notes may omit the dollar sign.
+An explicit `N/D` option valuation retains the known quantity and book cost
+with null price/value, instead of discarding the position or substituting zero.
+
+An option event with one positive number before blank price/amount cells uses
+that number as quantity only when the next physical line explicitly prints the
+missing strike. Both evidence lines are retained. Without that strike, the
+existing missing-quantity warning remains. Older return-of-capital disclosures
+whose text layer separates one blank marker from the row require the adjacent
+`RTN OF CAPITAL` note before the two remaining blank cells can be treated as
+disclosure; their `NL`/`CL F` and `VALUE` continuation lines are consumed together.
+The separately headed Future Settlement table is excluded from current-period
+activity, just as pending activity is excluded in TD; it remains visible in the
+immutable PDF. Its rows are not evidence of incomplete current-period extraction.
 
 ## Recognition and account shape
 
@@ -31,6 +185,12 @@ separate positions and cash snapshot scopes.
   those fragments are matched by fixed legal markers, never by amounts.
 - Account-transfer direction words followed by an account number (`TO` and
   `FROM`) are not instruments or tickers.
+- A named security `Transfer` with a printed share quantity uses that quantity's
+  sign for the position direction, even when its separately printed cash amount
+  has the opposite sign. The January 2025 ARM option-delivery rows print
+  `+2,000` shares with negative cash and `-2,000` with positive cash. The
+  subsequent sale's `ASSIGNMENT OF OPTION` continuation is an execution note,
+  not part of the ARM security name.
 - An en dash immediately before a money value is normalized as a negative
   sign, while an em dash remains a blank-cell marker. In-kind transfer and
   unpriced option-event quantities are read from the printed cell before those
@@ -72,7 +232,16 @@ separate positions and cash snapshot scopes.
   transactions across 2021-2023 and Feb/Apr 2026; each was spot-checked
   against the printed continuation line.
 - Curated name fallback respects native-currency listings for dual-listed
-  securities (for example, Barrick `ABX` in CAD and `GOLD` in USD).
+  securities, and a rename's printed name dates the row to one side of the
+  rename: Barrick resolves `ABX` in CAD throughout, while a USD row prints
+  `GOLD` for `BARRICK GOLD CORP` (pre-May 9, 2025) and `B` for
+  `BARRICK (MNG|MINING) CORP` (after) — each the identity that side's
+  holdings snapshots use. The static entries may carry a per-currency
+  destination for one printed name (`{"USD": "B"}` on the mining-corp
+  entry); the entries deliberately do not branch on the statement date.
+- The historical Boardwalk Real Estate Investment Trust name resolves to
+  `BEI.UN` in CAD: the same CIBC TFSA later prints `BOARDWALK REAL ESTATE
+  INVT` and `(BEI.UN/TSX)` on one holdings row (October 2022 PDF, page 2).
 - `EFT DEBIT BANK ACCOUNT` is cash entering the brokerage account. Signed
   `Contrib TRANSFER TO/FROM` rows retain their account-transfer direction and
   never turn `TO`/`FROM` into an instrument. The account reference's journal
@@ -132,11 +301,33 @@ separate positions and cash snapshot scopes.
   unit (2.8.7) — so the printed `-2` records as `-0.002`: the dust a full
   redemption leaves behind, exactly the balance the flatten clears
   (`1000THS=639` in the wire footer is the same shorthand).
+- The 2025 Investor's Edge layout prints a resulting-name-change pair under
+  the abbreviated verb `Rslt nm ch` (2.9.3): one row per identity the same
+  day — the old name with a negative quantity under a
+  `SURRENDERED - NAME CHANGE` note, the new name with the matching positive
+  quantity under `RESULT OF NAME CHANGE` — with blank price/amount cells.
+  Each row records as a non-cash `name_change` position delta on its own
+  printed identity, so the rollforward consumes the ± legs as ordinary
+  deltas (corpus instance: Barrick `GOLD` → `B` and Osisko → `OR`,
+  May 2025; spot-checked against the printed page). The identity split is
+  still a dated relationship: only a printed `FROM <old> TO <new>` phrase
+  creates `instrument_ticker_changes` lineage, so paired CIBC rows stay two
+  transactions and never merge by name or residual.
 - A dividend whose note line prints a reinvest price with a blank cash cell
   (`REINVESTED DIV @ 15.7635`, or the squeezed legacy `REINVEST. JAN 29 2016
   @ 9.0419` shape) is an in-kind reinvestment: it is recorded as
   `reinvest_dividend` with the printed share count, not as a cash dividend.
   A printed amount keeps the row a cash dividend regardless of its notes.
+  The September 2023 PDF extraction splits one printed `REINVESTED DIV` marker
+  into `R EINVESTED DIV`; it remains a row-local note, so the 41.498-unit CIBC
+  Dividend Income reinvestment participates in the position rollforward.
+  `ETF UNIT NEW NO PAR DEC 2014` is a digit-bearing legal-description wrap
+  under four currency-transfer/trade rows, not a separate activity row.
+- A dividend dated within seven days before the period start but printed in a
+  complete current cash section retains its printed date and carries a
+  `statement_period` cash effect. The April 2024 USD section first prints the
+  March 28 BHP dividend after its April 1 opening balance; that amount is in
+  April's closing cash. An incomplete cash section cannot claim this precision.
 - `NON-RES TAX WITHHELD` is a fixed label with no security columns (the em
   dashes are the blank symbol cells): the row is a pure cash event and is
   recorded without an unresolved-identity marker. Tax rows that do print a

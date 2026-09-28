@@ -1,0 +1,41 @@
+# Synthetic fixture: RBC's abbreviated "RTC" prior-year book-cost return
+# of capital row (head line over fund-name wrap, "<YYYY> RETURN OF
+# CAPITAL", "ADJUSTMENT TO BOOK COST", amount), and an account-transfer
+# security row (TRFIN reference, short printed name, no ticker) whose
+# identity comes from the statement's own Asset Review holding. Mirrors
+# the printed grammar of the 2025-05-30 statements; names and figures are
+# synthetic. No real customer data.
+#
+# The TRFIN row is in-kind only under quantity-column geometry (see
+# test_rbc_roc_book_cost_and_transfer_identity_from_holding); text-only
+# parsing reads its 10 as transfer cash, so the printed closing balance
+# balances under both readings.
+RBC Direct Investing
+Cdn. Dollar Statement 2025
+Your Account Number: 111-33333-2-1
+Margin - Long
+Order Execution Only MAY 30
+Date of Last Statement: APR. 30, 2025
+Asset Review
+Common Shares
+SAMPLE MINING CORPORATION SMC 2,000 41.000 90,000.00 $82,000.00
+2,000
+Foreign Securities
+SAMPLE GOLD CORPORATION SGD 10 72.320 643.52 $723.20
+COMMON STOCK
+10
+Account Activity
+Opening Balance (APR. 30, 2025) $2,836.92
+DEC. 31 RTC SAMPLE BOND ETF
+INDEX ETF CAD UNITS
+2024 RETURN OF CAPITAL
+ADJUSTMENT TO BOOK COST
+$479.22
+MAY 28 TRFIN146 SAMPLE GOLD CORPORATION 10
+COMMON STOCK
+ACCOUNT TRANSFER
+BOOK VALUE 643.52
+FROM ACCOUNT 111-99999-1
+MAY 30 TFR IN FROM SAMPLE BANK 6,000.00
+Closing Balance (MAY 30, 2025) $8,846.92
+FOOTNOTES

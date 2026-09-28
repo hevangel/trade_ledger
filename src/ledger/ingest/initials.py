@@ -155,11 +155,27 @@ def infer_initials(path: Path | str | None = None) -> dict:
             ).fetchone()
             if not first_bal:
                 continue
+            uncertain_period_cash = conn.execute(
+                "SELECT 1 FROM transactions t "
+                "  JOIN statements owner ON owner.statement_id = t.statement_id "
+                " WHERE t.account_id = ? AND t.currency = ? "
+                "   AND t.cash_effective_precision = 'statement_period' "
+                "   AND owner.period_start <= ? "
+                f"   AND {canonical_transaction} "
+                " LIMIT 1",
+                (acct, ccy, first),
+            ).fetchone()
+            if uncertain_period_cash:
+                # The first closing checkpoint contains this row, but its day
+                # within the owning period is unknown. Back-solving would move
+                # that later cash into a fabricated pre-history balance.
+                continue
             bal = float(first_bal["balance"] or 0.0)
             net_rows = conn.execute(
                 "SELECT COALESCE(SUM(COALESCE(cash_delta, net_amount)), 0) AS s "
                 "  FROM transactions t "
                 " WHERE t.account_id = ? AND t.currency = ? "
+                "   AND t.cash_effective_precision = 'exact' "
                 "   AND COALESCE(t.cash_effective_date, t.trade_date) <= ? "
                 "   AND COALESCE(t.cash_delta, t.net_amount) IS NOT NULL "
                 f"   AND t.txn_type NOT IN ({','.join('?' * len(NON_CASH_TXN_TYPES))}) "

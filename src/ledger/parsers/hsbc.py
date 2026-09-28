@@ -40,6 +40,7 @@ from .types import (
     ParsedStatement,
     ParsedTxn,
     ParseResult,
+    SourceSpan,
 )
 
 _MONTH3 = {m: i for i, m in enumerate(
@@ -107,7 +108,7 @@ def _normalize(text: str) -> str:
 
 
 def _opt_expiry(yy: str, dd: str | None, mm: str) -> str | None:
-    mn = _option_mon(mm)
+    mn = 2 if mm.upper() == "FB" else _option_mon(mm)
     if mn is None:
         return None
     year = 2000 + int(yy)
@@ -246,6 +247,17 @@ def _parse_holdings(text: str, currency: str, stmt: ParsedStatement) -> bool:
         if not s:
             continue
         lower = s.lower()
+        compact = re.sub(r"\s+", "", lower)
+        if (
+            re.fullmatch(r"page\d+/\d+", compact)
+            or re.fullmatch(r"\*\d+[a-z]\d+\*", compact)
+            or re.fullmatch(r"\d{16}", compact)
+            or compact.startswith(("statementperiod", "account#", "closingbalanceaftersettlement"))
+            or "gstnumber" in compact
+            or "partorallofthebookcost" in compact
+            or "paperformatore-delivery,pleasecontactus" in compact
+        ):
+            continue
         if (
             re.match(r"^HRI\s+-\s+-", s, re.IGNORECASE)
             or re.match(r"^HSBCH\d+_", s, re.IGNORECASE)
@@ -282,6 +294,14 @@ def _parse_holdings(text: str, currency: str, stmt: ParsedStatement) -> bool:
         opt_m = RE_OPT.search(s)
         if section == "Options" and opt_m:
             after = s[opt_m.end():].strip()
+            quantity_token = after.split()[0] if after.split() else ""
+            if not re.fullmatch(r"-?\(?[\d,]+(?:\.\d+)?\)?-?", quantity_token):
+                saw_holdings = False
+                stmt.quarantine.append(ParsedQuarantine(
+                    raw_line=ln,
+                    reason="option holding quantity contains an unreadable sign or glyph",
+                ))
+                continue
             nums = re.findall(r"-?\(?[\d,]+(?:\.\d+)?\)?-?", after)
             if len(nums) < 4:
                 stmt.quarantine.append(ParsedQuarantine(
@@ -365,15 +385,110 @@ def _parse_holdings(text: str, currency: str, stmt: ParsedStatement) -> bool:
     return saw_holdings
 
 
+def pending_put_assignment_matches(option: ParsedTxn, text: str) -> list[tuple[str, str]]:
+    """Return printed pending stock rows that support a quantity-only put closure."""
+    contract = option.instrument
+    if (not contract or contract.asset_type != "option" or contract.option_type != "PUT"
+            or option.txn_type != "option_buy_to_open" or not option.quantity
+            or option.quantity <= 0 or option.price is not None or option.net_amount is not None):
+        return []
+    matches = []
+    pattern = re.compile(
+        r"^([A-Z][a-z]{2})(\d{1,2}) Bought ([^\n]+?) "
+        r"([\d,]+) ([\d,.]+) \([\d,.]+\)\n"
+        r"ASOF[A-Z]{3}\d{1,2},\d{4}\nASSIGNED$", re.MULTILINE,
+    )
+    for match in pattern.finditer(text):
+        mon, day, name, quantity, price = match.groups()
+        month = _MONTH3.get(mon)
+        if month is None:
+            continue
+        option_date = date.fromisoformat(option.trade_date)
+        year = option_date.year + (month == 1 and option_date.month == 12)
+        try:
+            settled = date(year, month, int(day))
+        except ValueError:
+            continue
+        if (0 <= (settled - option_date).days <= 4
+                and parse_money(quantity) == option.quantity * contract.option_multiplier
+                and parse_money(price) == contract.option_strike):
+            matches.append((name, match.group(0)))
+    return matches
+
+
+def link_printed_put_assignments(stmt: ParsedStatement) -> None:
+    """Recognize quantity-only option closures backed by explicit assignment rows."""
+    candidates = []
+    for option in stmt.transactions:
+        contract = option.instrument
+        if (not contract or contract.asset_type != "option"
+                or contract.option_type != "PUT"
+                or option.txn_type != "option_buy_to_open"
+                or not option.quantity or option.quantity <= 0
+                or option.price is not None or option.net_amount is not None):
+            continue
+        for stock in stmt.transactions:
+            if (stock.txn_type != "buy" or not stock.instrument
+                    or "ASSIGNED" not in stock.raw_line.splitlines()
+                    or stock.quantity != option.quantity * contract.option_multiplier
+                    or stock.price != contract.option_strike
+                    or not 0 <= (date.fromisoformat(stock.trade_date)
+                                 - date.fromisoformat(option.trade_date)).days <= 4):
+                continue
+            holdings = [p for p in stmt.positions
+                        if p.instrument.asset_type == "equity"
+                        and p.instrument.resolution_method != "unresolved_printed_identity"
+                        and p.instrument.symbol == contract.option_root
+                        and p.instrument.name == stock.instrument.name
+                        and p.currency == option.currency == stock.currency]
+            if len(holdings) == 1:
+                candidates.append((option, stock, holdings[0]))
+    for option, stock, holding in candidates:
+        if (sum(o is option for o, _, _ in candidates) != 1
+                or sum(s is stock for _, s, _ in candidates) != 1):
+            continue
+        option.txn_type = "option_assignment"
+        option.position_delta = option.quantity
+        option.cash_delta = 0.0
+        option.raw_line += "\n" + stock.raw_line + "\n" + holding.raw_line
+        if option.source_span is not None:
+            # Staged identity resolution may establish the match after the
+            # parser attached spans. Do not retain single-row geometry for
+            # the now multi-row evidence; layout enrichment can rebuild it.
+            option.source_span = SourceSpan(
+                raw_text=option.raw_line, parser_rule="hsbc:printed_put_assignment",
+            )
+
+
 def _parse_activity(text: str, currency: str, year_default: int,
                     stmt: ParsedStatement) -> bool:
     m_start = re.search(r"Account activity since your last statement", text, re.IGNORECASE)
     if not m_start:
-        return
+        # A quiet account may print only its as-of holdings and pending
+        # transactions. The holdings Cash row is a closing checkpoint, not
+        # evidence of an opening balance or a settled pending purchase.
+        holdings = re.search(
+            r"Details of holdings in your account(.*?)(?:Pending transactions|Important Information|$)",
+            text, re.IGNORECASE | re.DOTALL,
+        )
+        cash_rows = list(re.finditer(
+            r"^Cash\s+(\(?-?[\d,]+\.\d{2}\)?-?)\s+\(?-?\d+(?:\.\d+)?\)?\s*$",
+            holdings.group(1) if holdings else "", re.MULTILINE,
+        ))
+        if len(cash_rows) == 1 and (closing := parse_money(cash_rows[0].group(1))) is not None:
+            raw = cash_rows[0].group(0).strip()
+            stmt.cash_balances.append(ParsedCashBalance(
+                currency=currency, opening_balance=None, closing_balance=closing, raw_line=raw,
+            ))
+            return True
+        return False
     body = text[m_start.end():]
     # Stop at "Pending transactions" or "Important Information" or page footer.
+    pending_text = ""
     cutoff = re.search(r"\bPending transactions\b|\bImportant Information\b", body, re.IGNORECASE)
     if cutoff:
+        if cutoff.group(0).lower() == "pending transactions":
+            pending_text = body[cutoff.end():]
         body = body[:cutoff.start()]
 
     opening = closing = None
@@ -415,6 +530,10 @@ def _parse_activity(text: str, currency: str, year_default: int,
 
         m = RE_ACT_ROW.match(s)
         if not m:
+            if stmt.transactions and (s == "ASSIGNED" or re.fullmatch(
+                r"ASOF[A-Z]{3}\d{1,2},\d{4}", s,
+            )):
+                stmt.transactions[-1].raw_line += "\n" + s
             continue
         mon, dd, verb, rest = m.groups()
         mn = _MONTH3.get(mon)
@@ -425,6 +544,12 @@ def _parse_activity(text: str, currency: str, year_default: int,
         except ValueError:
             continue
         txn_type = _classify_activity(verb)
+        if verb.upper() == "TSF" and re.fullmatch(
+            r"RTN[\d-]+NSF\s+\([\d,]+\.\d{2}\)", rest, re.IGNORECASE
+        ):
+            # The March 2023 cash table prints a returned, NSF-marked
+            # transfer as a negative amount. It reverses the earlier deposit.
+            txn_type = "transfer_out"
         if txn_type is None:
             stmt.quarantine.append(ParsedQuarantine(
                 raw_line=ln,
@@ -454,14 +579,25 @@ def _parse_activity(text: str, currency: str, year_default: int,
                 tail_nums = re.findall(r"\(?-?[\d,]+(?:\.\d+)?\)?-?", tail)
                 if len(tail_nums) >= 1:
                     qty = parse_money(tail_nums[0])
-                # No explicit price/amount in HSBC option open/close rows
-            else:
-                # Equity buy/sell: pull last 3 numbers.
-                tail_nums = nums
+                if len(tail_nums) >= 2:
+                    price = parse_money(tail_nums[1])
                 if len(tail_nums) >= 3:
-                    qty = parse_money(tail_nums[-3])
-                    price = parse_money(tail_nums[-2])
-                    amount = parse_money(tail_nums[-1])
+                    amount = parse_money(tail_nums[2])
+                # Partial fills can omit cash and print an aggregate on the
+                # final fill. Preserve the blank; never derive qty * price.
+            else:
+                # Match the financial columns at the end, excluding digits
+                # inside product names such as RBBFDUSTR12MBILLETF. Partial
+                # fills can print quantity and price with blank cash.
+                financial = re.search(
+                    r"\s+(\(?-?[\d,]+(?:\.\d+)?\)?-?)\s+"
+                    r"([\d,]+(?:\.\d+)?)(?:\s+"
+                    r"(\(?-?[\d,]+(?:\.\d+)?\)?-?))?\s*$", rest,
+                )
+                if financial:
+                    qty = parse_money(financial.group(1))
+                    price = parse_money(financial.group(2))
+                    amount = parse_money(financial.group(3)) if financial.group(3) else None
         elif txn_type in {"dividend", "distribution", "interest_income",
                           "tax_withholding", "fee", "interest_expense"}:
             if len(nums) >= 2:
@@ -479,6 +615,22 @@ def _parse_activity(text: str, currency: str, year_default: int,
         else:  # journal, transfer_out, deposit, withdrawal etc.
             if nums:
                 amount = parse_money(nums[-1])
+
+        currency_etf_transfer = re.fullmatch(
+            r"HORIZONSUSDOLLCURRETF\s+(\(?[\d,]+\)?-?)", rest,
+            re.IGNORECASE,
+        )
+        if (verb.lower().rstrip(".") == "internaltfr"
+                and currency_etf_transfer and currency in {"CAD", "USD"}):
+            # February/September 2023 print this integer in QUANTITY,
+            # leaving cash blank. The catalog's explicit DLR/DLR.U pair
+            # keeps the two native-currency listings distinct.
+            instrument = ParsedInstrument(
+                asset_type="etf", symbol="DLR" if currency == "CAD" else "DLR.U",
+                currency=currency, name="HORIZONSUSDOLLCURRETF",
+            )
+            qty = parse_money(currency_etf_transfer.group(1))
+            amount = 0.0
 
         # Refine option open/close direction
         if opt_m and txn_type in {"buy", "sell"}:
@@ -511,6 +663,16 @@ def _parse_activity(text: str, currency: str, year_default: int,
             description=rest, raw_line=ln,
         ))
 
+    from .hsbc_fill_groups import link_fill_groups
+
+    link_fill_groups(stmt.transactions, body)
+    link_printed_put_assignments(stmt)
+    for option in stmt.transactions:
+        matches = pending_put_assignment_matches(option, pending_text)
+        if matches:
+            # Supporting evidence only: pending purchases are not September
+            # movements and must not be inserted into the current cash ledger.
+            option.raw_line += "\nPending transactions\n" + "\n".join(raw for _, raw in matches)
     if closing is not None:
         stmt.cash_balances.append(ParsedCashBalance(
             currency=currency, opening_balance=opening,
@@ -528,7 +690,7 @@ def _parse_activity(text: str, currency: str, year_default: int,
 # ----------------------------------------------------------------- Parser
 class HSBCParser:
     NAME = "hsbc"
-    VERSION = "2.5.0"
+    VERSION = "2.5.9"
 
     def can_handle(self, folder_name: str, first_page_text: str) -> bool:
         if folder_name == "HSBC direct invest":

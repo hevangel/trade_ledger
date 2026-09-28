@@ -7,6 +7,8 @@ import { SmartFilterIcon, type SmartOption } from "../SmartSelect";
 import { SourceLink } from "../SourceLink";
 import { usePortfolio } from "../portfolio";
 import { useI18n } from "../i18n";
+import { accountScope } from "../accountScope";
+import { QueryStatus } from "../QueryStatus";
 
 function fmtNum(n: number | null | undefined, dec = 2) {
   if (n === null || n === undefined) return "";
@@ -146,13 +148,7 @@ export default function Transactions() {
 
   // If a portfolio is set AND the user hasn't manually picked accounts,
   // restrict the query to the portfolio's accounts.
-  const effectiveAcctIds = showAllAccounts
-    ? []
-    : accountIds.length > 0
-      ? accountIds
-      : activeAccountIds.length > 0
-        ? activeAccountIds.map(String)
-        : [];
+  const effectiveAcctIds = accountScope(accounts, activeAccountIds, accountIds, institutions, showAllAccounts).ids;
 
   const txnsQ = useQuery({
     queryKey: ["txns", start, end, institutions, effectiveAcctIds, symbols, types, currencies, minAbs],
@@ -521,18 +517,7 @@ export default function Transactions() {
         )}
       </div>
 
-      {txnsQ.isLoading && <p className="muted">Loading transactions…</p>}
-      {txnsQ.isError && (
-        <div className="card status-error">
-          Transactions API is not responding. Start the backend with
-          <code> uv run ledger serve </code> and reload this page.
-        </div>
-      )}
-      {!txnsQ.isLoading && !txnsQ.isError && (txnsQ.data?.rows.length ?? 0) === 0 && (
-        <div className="card muted">
-          No transactions match the current filters.
-        </div>
-      )}
+      <QueryStatus query={txnsQ} empty={!txnsQ.data?.rows.length} />
 
       <div className="card table-scroll transactions-table-wrap" ref={tableWrapRef} onScroll={handleTableScroll}>
         <table className="transactions-table" style={{ minWidth: `${tableMinWidth}px` }}>

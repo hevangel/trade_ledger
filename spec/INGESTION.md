@@ -31,16 +31,24 @@ discover path
   -> enrich explicit old/new ticker-change pairs
   -> validate the complete ParseResult
   -> conservatively resolve printed identities
+  -> link source-supported HSBC put assignments after listing resolution
   -> stage one source in a SQLite savepoint
   -> atomically activate the fully written source run
   -> pair transfers, rebuild movement links, and persist checkpoint equations
   -> regenerate derived ingestion audit indexes
 ```
 
-The registered parsers are CIBC, HSBC, RBC, and TD. CIBC, RBC, and TD report
-`2.7.0`; HSBC reports `2.5.0`. Parser, contract, schema, and resolver changes
+The registered parsers are CIBC `2.9.1`, HSBC `2.5.1`, RBC `2.8.6`, and TD
+`2.10.2`. Parser, contract, schema, and resolver changes
 intentionally invalidate older active cache entries so a reviewed re-ingest
 exercises the current extraction contract.
+
+Same-statement symbol matching may align equity/ETF classification only when
+both the activity and holding are equity/ETF instruments. An option sharing
+the underlying ticker cannot supply the identity of a stock or ETF trade.
+Resolver v8 enforces this boundary; the December 2022 CIBC JETS and DBA ETF
+sales retain their ETF identities even though only their put options remain
+in the closing holdings.
 
 ## Independent layout enrichment
 

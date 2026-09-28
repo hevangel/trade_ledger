@@ -11,6 +11,12 @@ This note records parser and repair cases that are easy to get wrong when statem
   (`RCI-B.TO`). Different exchange listings may share one `security_id`; share
   classes that only share an issuer remain separate securities.
 - Use `parsers/name_resolver.py` only for conservative security-name aliases that are defensible from statement text and public ticker conventions.
+- A ticker-carrying rename splits a dual-listed name into two era-correct
+  destinations: the printed name dates the row to one side of the rename
+  (Barrick: USD `BARRICK GOLD CORP` → `GOLD`, `BARRICK MNG/MINING CORP` →
+  `B`; CAD `ABX` throughout). Map each printed name to the identity that
+  side's holdings snapshots use — never branch on the statement date, and
+  never send both eras to one ticker.
 - When a transaction has a synthetic or missing symbol, `ledger ingest repair-symbols` first tries the known-name resolver, then matches the row to same-statement holdings by description words, quantity hints, currency, and canonical holding symbols.
 - Generic activity labels such as `DIVIDEND`, `DISTRIBUTION`, and `DISTRIB.` are placeholders, not instruments. Repair should resolve them from the underlying description or holding row.
 - Tax withholding rows often print only `NON-RES TAX WITHHELD`; they should inherit the nearest same-day dividend/distribution/return-of-capital instrument for the same account, statement, and currency.

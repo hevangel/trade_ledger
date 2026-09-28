@@ -9,6 +9,7 @@ from datetime import date
 from pathlib import Path
 
 from ..db import sqlite as sqlite_db
+from ..option_splits import option_split_events
 from ..quantity import (
     IN_KIND_BLANK_CASH_TYPES,
     LEGACY_UNDERIVABLE_POSITION_TYPES,
@@ -32,8 +33,17 @@ CASH_TOLERANCE = 0.01
 MAX_PERIOD_GAP_DAYS = 7
 POSITION_EFFECT_TYPES = POSITION_AFFECTING_TYPES
 AUTOMATIC_NAME_METHODS = {"account_holding_name", "portfolio_holding_name"}
+NAME_RESOLVABLE_TYPES = (
+    "buy", "sell", "reinvest_dividend", "dividend", "distribution",
+    "tax_withholding", "return_of_capital", "transfer_in", "transfer_out",
+    "merger", "journal",
+)
 
 _TRADE_VERB_RE = re.compile(r"^\s*(?:BOUGHT|SOLD|BUY|SELL)\s+", re.IGNORECASE)
+_INCOME_VERB_RE = re.compile(r"^(?:DIVIDEND|DIV\s*REIN)\s+", re.IGNORECASE)
+_INCOME_NUMERIC_TAIL_RE = re.compile(
+    r"(?<!\S)[+-]?\$?\d[\d,]*(?:\.\d+)?-?\s+\$?[+-]?\d[\d,]*(?:\.\d+)?"
+)
 _TRADE_NUMERIC_TAIL_RE = re.compile(
     r"(?<!\S)[+-]?\$?\d[\d,]*(?:\.\d+)?-?\s+"
     r"\$?[+-]?\d[\d,]*(?:\.\d+)?\s+"
@@ -88,6 +98,7 @@ _NAME_ABBREVIATIONS = {
     "MKT": "MARKET",
     "GLB": "GLOBAL",
     "HORZN": "HORIZONS",
+    "GROWT": "GROWTH",
 }
 _GENERIC_NAME_TOKENS = {
     "BMO", "CIBC", "DIREXION", "GLOBAL", "HORIZONS", "INVESCO",
@@ -122,13 +133,36 @@ def _parse_date(value: str | None) -> date | None:
 
 def _security_name_prefix(value: str | None) -> str:
     """Keep the printed security-name portion before trade/holding numerics."""
-    text = (value or "").upper().replace("|", " ")
-    text = _TRADE_VERB_RE.sub("", text)
-    numeric_tail = _TRADE_NUMERIC_TAIL_RE.search(text)
-    if numeric_tail:
-        text = text[: numeric_tail.start()]
-    text = _BROKER_REFERENCE_RE.sub(" ", text)
-    return " ".join(text.split())
+    parts = []
+    for part in re.split(r"[|\n]", (value or "").upper()):
+        part = part.strip()
+        if re.match(
+            r"^(?:UNSOLICITED|AS\s*OF|EXERCISE OF OPTION|REC\b|REINV|CASH DIV|DA$|"
+            r"ACCOUNT TRANSFER|MARKET VALUE|(?:TO|FROM) ACCOUNT\b|"
+            r"AVG PRICE SHOWN)", part,
+        ):
+            continue
+        if "CONTINUEDONNEXTPAGE" in part:
+            continue
+        part = _TRADE_VERB_RE.sub("", part)
+        if _INCOME_VERB_RE.match(part):
+            part = _INCOME_VERB_RE.sub("", part)
+            income_tail = _INCOME_NUMERIC_TAIL_RE.search(part)
+            if income_tail:
+                part = part[:income_tail.start()]
+        part = re.sub(r"^(?:TRFIN\d+|TFR\s+(?:IN|OUT))\s+", "", part)
+        # CIBC appends an option-delivery note to the security name on the
+        # resulting stock sale. That note describes why the trade happened;
+        # it is not part of the underlying's printed identity.
+        part = re.split(r"\b(?:ASSIGNMENT|EXERCISE)\s+OF\s+OPTION\b", part, maxsplit=1)[0]
+        part = re.split(r"\bTFR\s+(?:TO|FR)\s+TYPE\s+\d+\b", part, maxsplit=1)[0]
+        part = re.split(r"\bSHRS SURRENDERED\s*-\s*MERGER\b", part, maxsplit=1)[0]
+        part = re.split(r"\b(?:R\s+EINVESTED|REINVESTED)\s+DIV\s*@", part, maxsplit=1)[0]
+        numeric_tail = _TRADE_NUMERIC_TAIL_RE.search(part)
+        if numeric_tail:
+            part = part[:numeric_tail.start()]
+        parts.append(_BROKER_REFERENCE_RE.sub(" ", part))
+    return " ".join(" ".join(parts).split())
 
 
 def _security_name_words(value: str | None) -> tuple[str, ...]:
@@ -285,11 +319,11 @@ def resolve_trade_instruments_from_holdings(
                        resolution_method = 'unresolved_printed_identity',
                        resolution_confidence = 0.0,
                        resolution_evidence_id = evidence_id
-                 WHERE txn_type IN ('buy', 'sell', 'reinvest_dividend')
+                 WHERE txn_type IN ({','.join('?' for _ in NAME_RESOLVABLE_TYPES)})
                    AND resolution_method IN ({method_placeholders})
                    AND COALESCE(resolution_source, 'auto') = 'auto'
                 """,
-                sorted(AUTOMATIC_NAME_METHODS),
+                (*NAME_RESOLVABLE_TYPES, *sorted(AUTOMATIC_NAME_METHODS)),
             ).rowcount
             or 0
         )
@@ -299,7 +333,7 @@ def resolve_trade_instruments_from_holdings(
         position_rows = conn.execute(
             f"""
             SELECT ps.account_id, ps.currency, ps.instrument_id, ps.evidence_id,
-                   ps.as_of_date, ps.raw_line, i.name
+                   ps.as_of_date, ps.raw_line, ps.security_description, i.name
               FROM position_snapshots ps
               JOIN instruments i ON i.instrument_id = ps.instrument_id
              WHERE i.asset_type IN ('equity', 'etf', 'mutual_fund')
@@ -310,17 +344,23 @@ def resolve_trade_instruments_from_holdings(
         for row in position_rows:
             _add_name_observation(catalog, portfolio_catalog, row, row["name"])
             _add_name_observation(catalog, portfolio_catalog, row, row["raw_line"])
+            _add_name_observation(
+                catalog, portfolio_catalog, row, row["security_description"]
+            )
 
         transactions = conn.execute(
             f"""
             SELECT transaction_id, account_id, trade_date, currency, description
               FROM transactions
-             WHERE txn_type IN ('buy', 'sell', 'reinvest_dividend')
+             WHERE txn_type IN ({','.join('?' for _ in NAME_RESOLVABLE_TYPES)})
                AND instrument_id IS NULL
                AND resolution_method = 'unresolved_printed_identity'
+               AND (txn_type <> 'journal' OR UPPER(description) LIKE 'DIVREIN %'
+                    OR UPPER(description) LIKE 'DIV REIN %')
                AND {canonical_statement_clause('statement_id')}
              ORDER BY trade_date, transaction_id
-            """
+            """,
+            NAME_RESOLVABLE_TYPES,
         ).fetchall()
         metrics: Counter[str] = Counter(reset=reset, scanned=len(transactions))
         for transaction in transactions:
@@ -669,8 +709,17 @@ def rebuild_position_transaction_links(path: Path | str | None = None) -> dict:
             previous_date = previous_snapshot_date.get(key)
             previous_clause = ""
             if previous_date is not None:
-                previous_clause = "AND t.trade_date > ?"
-                params.append(previous_date)
+                previous_clause = """AND (
+                    t.trade_date > ? OR (
+                        t.statement_id = ?
+                        AND ts.period_start IS NOT NULL
+                        AND t.trade_date < ts.period_start
+                        AND (t.txn_type = 'reinvest_dividend'
+                             OR (t.txn_type = 'journal'
+                                 AND t.cash_effective_precision = 'statement_period'))
+                    )
+                )"""
+                params.extend((previous_date, snapshot["statement_id"]))
             transactions = conn.execute(
                 f"""
                 SELECT t.transaction_id, t.instrument_id, t.txn_type, t.quantity,
@@ -683,12 +732,16 @@ def rebuild_position_transaction_links(path: Path | str | None = None) -> dict:
                    AND (
                         (t.trade_date <= ?
                          AND NOT (
-                             t.txn_type = 'reinvest_dividend'
+                             (t.txn_type = 'reinvest_dividend'
+                              OR (t.txn_type = 'journal'
+                                  AND t.cash_effective_precision = 'statement_period'))
                              AND ts.period_start IS NOT NULL
                              AND t.trade_date < ts.period_start
                          ))
                      OR (
-                            t.txn_type = 'reinvest_dividend'
+                            (t.txn_type = 'reinvest_dividend'
+                             OR (t.txn_type = 'journal'
+                                 AND t.cash_effective_precision = 'statement_period'))
                         AND ts.period_start IS NOT NULL
                         AND t.trade_date < ts.period_start
                         AND t.statement_id = ?
@@ -987,12 +1040,16 @@ def _position_interval_replay(
            AND (
                 (t.trade_date > ? AND t.trade_date <= ?
                  AND NOT (
-                     t.txn_type = 'reinvest_dividend'
+                     (t.txn_type = 'reinvest_dividend'
+                      OR (t.txn_type = 'journal'
+                          AND t.cash_effective_precision = 'statement_period'))
                      AND ts.period_start IS NOT NULL
                      AND t.trade_date < ts.period_start
                  ))
            OR (
-                    t.txn_type = 'reinvest_dividend'
+                    (t.txn_type = 'reinvest_dividend'
+                     OR (t.txn_type = 'journal'
+                         AND t.cash_effective_precision = 'statement_period'))
                 AND ts.period_start IS NOT NULL
                 AND t.trade_date < ts.period_start
                 AND t.statement_id = ?
@@ -1020,6 +1077,9 @@ def _position_interval_replay(
     components: dict[str, list[tuple[int, float]]] = defaultdict(list)
     missing: dict[str, int] = defaultdict(int)
     triggered_change_ids: set[int] = set()
+    split_events = option_split_events(
+        conn, account_id=account_id, after=prior_checkpoint, before=current_checkpoint,
+    )
     for row in rows:
         instrument_id = row["instrument_id"]
         instrument_key = row["instrument_key"]
@@ -1030,6 +1090,15 @@ def _position_interval_replay(
         id_to_key.setdefault(instrument_id, instrument_key)
         component_key = id_to_key[instrument_id]
         transaction_id = int(row["transaction_id"])
+        split = split_events.get(transaction_id)
+        if split is not None and split.matches_balance(balances.get(split.predecessor_id, 0.0)):
+            moved = balances[split.predecessor_id]
+            id_to_key[split.predecessor_id] = split.predecessor_key
+            balances[split.predecessor_id] = 0.0
+            balances[instrument_id] = balances.get(instrument_id, 0.0) + moved * split.factor
+            components[split.predecessor_key].append((transaction_id, -moved))
+            components[component_key].append((transaction_id, moved * split.factor))
+            continue
         if row["successor_id"] is not None:
             successor_id = int(row["successor_id"])
             successor_key = str(row["successor_key"])
@@ -1094,9 +1163,10 @@ def _position_interval_replay(
           JOIN instruments pred ON pred.instrument_id = tc.from_instrument_id
           JOIN instruments succ ON succ.instrument_id = tc.to_instrument_id
          WHERE tc.effective_date > ? AND tc.effective_date <= ?
+           AND pred.currency = ? AND succ.currency = ?
          ORDER BY tc.effective_date, tc.ticker_change_id
         """,
-        (prior_checkpoint, current_checkpoint),
+        (prior_checkpoint, current_checkpoint, currency, currency),
     ).fetchall()
     for row in rename_rows:
         if row["ticker_change_id"] is not None and int(
@@ -1689,6 +1759,7 @@ def _cash_components(
     currency: str,
     period_start: str,
     period_end: str,
+    statement_id: int | None = None,
 ) -> tuple[list[tuple[int, float]], int]:
     """Return cash movements that take effect in one statement's cash period.
 
@@ -1699,20 +1770,47 @@ def _cash_components(
     """
     rows = conn.execute(
         f"""
-        SELECT t.transaction_id, t.txn_type, t.cash_delta, t.net_amount
+        SELECT t.transaction_id, t.txn_type, t.cash_delta, t.net_amount,
+               t.cash_effective_precision,
+               (SELECT COUNT(*) FROM transactions duplicate
+                 WHERE duplicate.transaction_id <> t.transaction_id
+                   AND duplicate.account_id = t.account_id
+                   AND duplicate.currency = t.currency
+                   AND duplicate.trade_date = t.trade_date
+                   AND duplicate.txn_type = t.txn_type
+                   AND duplicate.instrument_id IS t.instrument_id
+                   AND COALESCE(duplicate.cash_delta, duplicate.net_amount)
+                       = COALESCE(t.cash_delta, t.net_amount)
+                   AND {canonical_statement_clause("duplicate.statement_id")}
+               ) AS duplicate_count
           FROM transactions t
          WHERE t.account_id = ?
            AND t.currency = ?
-           AND COALESCE(t.cash_effective_date, t.trade_date) >= ?
-           AND COALESCE(t.cash_effective_date, t.trade_date) <= ?
+           AND (
+               (t.cash_effective_precision = 'exact'
+                AND COALESCE(t.cash_effective_date, t.trade_date) >= ?
+                AND COALESCE(t.cash_effective_date, t.trade_date) <= ?)
+               OR (t.cash_effective_precision = 'statement_period'
+                   AND t.statement_id = ?)
+           )
            AND {canonical_statement_clause("t.statement_id")}
-         ORDER BY COALESCE(t.cash_effective_date, t.trade_date), t.transaction_id
+         ORDER BY CASE t.cash_effective_precision
+                    WHEN 'exact' THEN COALESCE(t.cash_effective_date, t.trade_date)
+                    ELSE ?
+                  END, t.transaction_id
         """,
-        (account_id, currency, period_start, period_end),
+        (account_id, currency, period_start, period_end, statement_id, period_end),
     ).fetchall()
+    from ..cash_groups import covered_cash_fills
+
+    covered = covered_cash_fills(conn)
+    selected_ids = {int(row["transaction_id"]) for row in rows}
     components: list[tuple[int, float]] = []
     missing_effects = 0
     for row in rows:
+        if row["cash_effective_precision"] == "statement_period" and row["duplicate_count"]:
+            missing_effects += 1
+            continue
         if row["txn_type"] in NON_CASH_TXN_TYPES:
             continue
         # In-kind movements (journals, option delivery, account transfers)
@@ -1727,6 +1825,11 @@ def _cash_components(
             continue
         value = row["cash_delta"] if row["cash_delta"] is not None else row["net_amount"]
         if value is None:
+            if covered.get(int(row["transaction_id"])) in selected_ids:
+                # A zero contribution records constituent evidence in this
+                # equation; the reported cash cell remains NULL in the ledger.
+                components.append((int(row["transaction_id"]), 0.0))
+                continue
             missing_effects += 1
             continue
         if abs(float(value)) <= EXACT_TOLERANCE:
@@ -1766,6 +1869,7 @@ def _reconcile_cash_scopes(conn: sqlite3.Connection) -> dict[str, int]:
             currency=scope["currency"],
             period_start=scope["period_start"],
             period_end=scope["period_end"],
+            statement_id=scope["statement_id"],
         )
         opening_value = float(balance["opening_balance"]) if balance and balance["opening_balance"] is not None else None
         reported_close = float(balance["closing_balance"]) if balance else None

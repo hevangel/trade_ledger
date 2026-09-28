@@ -5,6 +5,7 @@ import Plot from "react-plotly.js";
 import { api } from "../api";
 import { plotlyTheme } from "../theme";
 import { useI18n } from "../i18n";
+import { QueryStatus } from "../QueryStatus";
 import { CollapsibleCard } from "../CollapsibleCard";
 import { sortTrades } from "../tradeSort";
 import type { TradeCol } from "../tradeSort";
@@ -197,6 +198,9 @@ export default function Research() {
 
   return (
     <>
+      {!!symbol && <QueryStatus query={pricesQ} empty={!pricesQ.data?.rows.length} />}
+      {!!symbol && tradesQ.isError && <QueryStatus query={tradesQ} />}
+      {!!symbol && finQ.isError && <QueryStatus query={finQ} />}
       {(pricesQ.data?.ticker_changes?.length ?? 0) > 0 && (
         <p className="muted">
           {t("research.tickerHistory")}: {pricesQ.data!.ticker_changes.map((change) =>

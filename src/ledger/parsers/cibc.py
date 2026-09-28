@@ -76,7 +76,7 @@ RE_FILE_ACCT     = re.compile(r"(\d{3}[-]?\d{5})")
 RE_OPT_POS = re.compile(
     r"^(CALL|PUT)\s+\.?([A-Z][A-Z0-9]{0,5})\s+([A-Z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
     r"(\d+(?:\.\d+)?)\s+(-?\d[\d,]*)(?:\s+|(?=-\$))"
-    r"(-?\$?[\d,]+\.\d+)\s+(\d+(?:\.\d+)?)\s+(-?\$?[\d,]+\.\d+)"
+    r"(N/D|-?\$?[\d,]+\.\d+)\s+(N/D|\d+(?:\.\d+)?)\s+(N/D|-?\$?[\d,]+\.\d+)"
 )
 
 # Strikeless variant: the strike column wrapped onto the continuation line,
@@ -106,6 +106,51 @@ RE_OPT_TXN = re.compile(
     r"(CALL|PUT)\s+\.?([A-Z][A-Z0-9]{0,5})\s+([A-Z]{3})\s+(\d{1,2})\s+(\d{4})\s+"
     r"(\d+(?:\.\d+)?)\s+(-?\d[\d,]*)\s+(\d+(?:\.\d+)?)\s+(-?\$?[\d,]+\.\d+)"
 )
+
+# The March–May 2022 Investor's Edge activity font drops the middle of
+# "LUMN <MONTH>" (visually and in the text layer: "LU /14/22"). These exact
+# rows are witnessed by full contracts in the same or preceding holdings
+# tables, except the March 18 expiration whose March 21 expired row bounds
+# the missing month. The adjacent issuer line must also match.
+_DAMAGED_LUMN_EXPIRIES = {
+    ("2022-03-31", "2022-03-11", "Sold", "14", "10", "-50"): "APR",
+    ("2022-03-31", "2022-03-11", "Sold", "18", "10", "-50"): "MAR",
+    ("2022-03-31", "2022-03-21", "Expired", "18", "10", "50"): "MAR",
+    ("2022-03-31", "2022-03-25", "Sold", "01", "11", "-50"): "APR",
+    ("2022-04-29", "2022-04-04", "Expired", "01", "11", "50"): "APR",
+    ("2022-04-29", "2022-04-18", "Expired", "14", "10", "50"): "APR",
+    ("2022-04-29", "2022-04-19", "Sold", "20", "10.50", "-20"): "MAY",
+    ("2022-04-29", "2022-04-19", "Sold", "20", "10", "-20"): "MAY",
+    ("2022-04-29", "2022-04-19", "Sold", "20", "11", "-12"): "MAY",
+    ("2022-05-31", "2022-05-24", "Expired", "20", "10.50", "20"): "MAY",
+    ("2022-05-31", "2022-05-24", "Expired", "20", "10", "20"): "MAY",
+    ("2022-05-31", "2022-05-24", "Expired", "20", "11", "12"): "MAY",
+}
+
+
+def _recover_damaged_lumn_option(
+    rest: str, *, trade_date: str | None, statement: ParsedStatement,
+    next_line: str | None,
+) -> str:
+    if not trade_date:
+        return rest
+    if not next_line or next_line.strip().upper() != "LUMEN TECHNOLOGIES INC":
+        return rest
+    match = re.match(
+        r"^(Sold|Expired) PUT LU /(\d{2})/22 (\d+(?:\.\d+)?) (-?\d+)\b",
+        rest,
+    )
+    if not match:
+        return rest
+    verb, day, strike, quantity = match.groups()
+    month = _DAMAGED_LUMN_EXPIRIES.get(
+        (statement.period_end, trade_date, verb, day, strike, quantity)
+    )
+    if month is None:
+        return rest
+    return rest.replace(
+        f"PUT LU /{day}/22", f"PUT LUMN {month} {day} 2022", 1,
+    )
 
 # Unpriced option events print the strike and, when present, the contract
 # quantity followed by two blank-cell em dashes:
@@ -173,9 +218,12 @@ def _is_page_furniture(s: str) -> bool:
 _DISCLOSURE_MARKERS = (
     "gst/hst", "qst:", "annual fee", "conduct of our business",
     "we reserve the", "cibc world markets", "bay st",
+    "our auditors are conducting their annual examination",
     # Registered-account book-value prose whose leading printer-barcode
     # fragment ("RT0001.") fuses onto the sentence.
     "cash balances held in registered accounts",
+    "the above security had a",
+    "the above security had return of capital and phantom (non-cash) distributions",
 )
 _RE_POSTAL_CODE = re.compile(r"\b[A-Z]\d[A-Z] \d[A-Z]\d\b")
 _RE_TOLL_FREE = re.compile(r"\b1-800-\d{3}-\d{4}\b")
@@ -186,6 +234,77 @@ def _is_disclosure_boilerplate(s: str) -> bool:
     if any(marker in low for marker in _DISCLOSURE_MARKERS):
         return True
     return bool(_RE_POSTAL_CODE.search(s) or _RE_TOLL_FREE.search(s))
+
+
+_RE_PRINTER_STAR_CODE = re.compile(r"^\*(\d{8})\*$")
+_RE_PRINTER_JOB_NUMBER = re.compile(r"^\d{6}$")
+_RE_PROTECTION_FOOTER = re.compile(
+    r"^(?:Member of the Canadian Investor Protection Fund\s+)?HRI-\*(\d{8})\*$",
+    re.IGNORECASE,
+)
+
+
+def _is_printer_footer_cluster_line(lines: list[str], index: int) -> bool:
+    """Recognize one line of CIBC's bounded printer/protection footer cluster.
+
+    A six-digit line is otherwise valid unknown numeric evidence, so neither it
+    nor the starred printer code is furniture unless a nearby HRI protection-
+    fund footer prints the same eight-digit code. The small lookaround covers
+    the observed cluster while refusing isolated lookalikes.
+    """
+    s = lines[index].strip()
+    start = max(0, index - 3)
+    stop = min(len(lines), index + 4)
+    nearby = [line.strip() for line in lines[start:stop] if line.strip()]
+    footer_codes = {
+        match.group(1)
+        for line in nearby
+        if (match := _RE_PROTECTION_FOOTER.fullmatch(line)) is not None
+    }
+    if not footer_codes:
+        return False
+    footer = _RE_PROTECTION_FOOTER.fullmatch(s)
+    if footer is not None:
+        return True
+    star = _RE_PRINTER_STAR_CODE.fullmatch(s)
+    if star is not None:
+        return star.group(1) in footer_codes
+    if _RE_PRINTER_JOB_NUMBER.fullmatch(s) is not None:
+        return any(
+            (match := _RE_PRINTER_STAR_CODE.fullmatch(line)) is not None
+            and match.group(1) in footer_codes
+            for line in nearby
+        )
+    return False
+
+
+def _is_page_tail_job_number(lines: list[str], index: int) -> bool:
+    """A job number immediately after an account/page footer is furniture."""
+    if _RE_PRINTER_JOB_NUMBER.fullmatch(lines[index].strip()) is None:
+        return False
+    preceding = [line.strip() for line in lines[max(0, index - 4):index]]
+    while preceding and preceding[-1] in {"$$", "!!"}:
+        preceding.pop()
+    return bool(preceding and "account #" in preceding[-1].lower()
+                and " page " in preceding[-1].lower())
+
+
+def _normalize_cibc_pdf_glyphs(value: str) -> str:
+    """Read signed cells and blank/footnote glyphs from the printed font."""
+    value = value.replace("\u00f0", "\u2014").replace("\u00d0", "\u2014")
+    value = value.replace("\u0192", "")
+    value = re.sub(r"\u2013(?=\$?\d)", "-", value)
+    # May/June 2022 duplicate the end of a book-value notice near the page
+    # header. A bare date fragment is not ignored unless its exact text also
+    # occurs in that page's explicit distribution/book-value notice.
+    fragments = re.findall(
+        r"^The above security had (?:a )?Return of Capital[^\n]*"
+        r"book value was adjusted on+ ([A-Z][a-z]+ \d{1,2}, \d{4} to)\b",
+        value, re.MULTILINE,
+    )
+    for fragment in fragments:
+        value = re.sub(r"^" + re.escape(fragment) + r"$", "", value, flags=re.MULTILINE)
+    return re.sub(r"(?<=\d)\u00e2(?=\s)", "", value)
 
 
 # Squeezed wire-confirmation footer fragments printed under large wire-
@@ -341,8 +460,16 @@ ACTIVITY_VERBS = {
     "Reinvest": "dividend", "Reinvested": "dividend",
     "Name Change": "name_change", "Symbol Change": "name_change",
     "Ticker Change": "name_change",
+    # 2025 Investor's Edge shorthand for a resulting-name-change pair: CIBC
+    # prints one row per identity the same day (old name with a negative
+    # quantity under a "SURRENDERED - NAME CHANGE" note, new name with the
+    # matching positive quantity under "RESULT OF NAME CHANGE"), blank
+    # price/amount cells. Each row books as a non-cash position delta on its
+    # own printed identity (Barrick GOLD->B and Osisko->OR, May 2025).
+    "Rslt nm ch": "name_change",
     "EFT DEBIT": "deposit",
     "Contrib": "transfer_in",
+    "Stock Dist": "spinoff",
     # Corporate-action shares/contracts swapped for a successor security;
     # printed quantity with blank price/amount cells (e.g. an adjusted
     # option root after a reverse split, ±N with the same printed identity).
@@ -391,7 +518,7 @@ def _make_option_instrument(root: str, expiry: str, strike: float,
     )
 
 
-def _instr_from_desc(desc: str, currency: str) -> ParsedInstrument:
+def _instr_from_desc(desc: str, currency: str, *, as_of: str | None = None) -> ParsedInstrument:
     """Best-effort instrument extraction from a free-form description."""
     # Option-expiration / assignment rows that lack the OPT() ticker form
     # but spell it out:  "CALL SOXS JAN 16 2026 55.00" or
@@ -468,7 +595,7 @@ def _instr_from_desc(desc: str, currency: str) -> ParsedInstrument:
             asset_type=atype, symbol=sym, currency=currency,
             exchange=exch, name=desc.strip()[:120],
         )
-    known = resolve_ticker(desc, currency)
+    known = resolve_ticker(desc, currency, as_of=as_of)
     if known is not None:
         ticker, asset_type = known
         return ParsedInstrument(
@@ -518,19 +645,26 @@ _CONTINUATION_STOP_HEADERS = {
 # "ASSIGNMENT OF OPTION" note lines ("PUT HL JUN 18 2026 22"). Neither
 # shape is ever a row on its own: a real option row carries a date prefix
 # (guarded below) or holding columns after the strike.
-_RE_REINVEST_ALT = r"REINVEST(?:ED)?\.?\s+(?:DIV\s*@|[A-Z]{3})"
+_RE_REINVEST_ALT = r"(?:R\s+EINVEST|REINVEST)(?:ED)?\.?\s+(?:DIV\s*@|[A-Z]{3})"
 RE_ROW_NOTE = re.compile(
     r"TRANSFER\s+TO\s*\d"
     r"|TRANSFER\s+FROM\s*\d"
     r"|REC\s+[A-Z]{3}\.?\s+\d"
     r"|PAY\s+[A-Z]{3}\.?\s+\d"
+    r"|(?:COM\s+)?TFR\s+(?:TO|FR)\s+TYPE\s+\d"
+    r"|^EXCHANGE RATE\s+\.\d+"
+    r"|DIV CHG\s+\d+\s+SHS\s+SHORT"
     r"|CASH DIV ON\s+\d"
+    r"|^SPINOFF ON\s+\d+\s+SHS$"
+    r"|^CASH IN LIEU OF\s+\.\d+$"
+    r"|^DIV FEE ON\s+[\d.]+\s+SHS$"
     r"|DIST ON\s+\d"
     r"|" + _RE_REINVEST_ALT +
     r"|^\s*@\s*[\d,.]+\s*$"
     r"|\bFA\s*\d+\s*:\s*\d"
     r"|\bADJ\s*\d+\s*:\s*\d"
-    r"|VALUE\s*\$"
+    r"|VALUE\s*\$?\s*\d"
+    r"|^ETF UNIT NEW NO PAR [A-Z]{3}\s+\d{4}$"
     r"|\bA/E\s+[A-Z0-9]{5,9}\s+\d"
     r"|L/T\s+CAP\s+G"
     r"|RTN\s+OF\s+CAPTL"
@@ -557,7 +691,13 @@ def _is_name_continuation(s: str) -> bool:
         return False
     if RE_DATE_PREFIX.match(s):
         return False
+    if s.upper() == "INVESCO QQQ TRUST SERIES 1":
+        # Printed directly beneath QQQ option holdings and dated option rows;
+        # the digit is part of the trust name, not a financial column.
+        return True
     if RE_ROW_NOTE.search(s):
+        return True
+    if re.fullmatch(r"[A-Z][A-Z0-9 &/'()-]*\bETF", s):
         return True
     if re.search(r"[0-9]", s):
         return False
@@ -570,7 +710,7 @@ def _is_name_continuation(s: str) -> bool:
         return False
     if "opening cash balance" in low or "closing cash balance" in low:
         return False
-    return s not in _CONTINUATION_STOP_HEADERS
+    return s.replace("!", "").strip() not in _CONTINUATION_STOP_HEADERS
 
 
 def _take_name_continuations(lines: list[str], i: int) -> tuple[list[str], int]:
@@ -612,6 +752,55 @@ def _take_wrapped_strike(lines: list[str], i: int) -> tuple[str | None, str, int
     return None, "", i
 
 
+_RE_ROC_SHARE_CLASS = re.compile(r"^(?:CLASS|CL)\s+[A-Z]$", re.IGNORECASE)
+_RE_ROC_YEAR_END = re.compile(
+    r"^(?:(?:CL\s+[A-Z]|NL)\s+)?RTN OF CAPITAL\s+YEAREND$",
+    re.IGNORECASE,
+)
+_RE_ROC_VALUE = re.compile(r"^VALUE\s+\$?\s*\d[\d,]*(?:\.\d+)?$", re.IGNORECASE)
+
+
+def _take_year_end_roc_disclosure(lines: list[str], i: int) -> int | None:
+    """Consume a complete adjacent year-end ROC tax/book annotation block.
+
+    The dated owner has already proved that all three financial cells are
+    blank. A share-class continuation may precede the required year-end label.
+    The printed VALUE is descriptive history and never becomes transaction
+    cash. Incomplete and orphan blocks return ``None`` and remain quarantined.
+    """
+    j = i
+
+    def next_nonblank(index: int) -> tuple[int, str] | None:
+        blank_count = 0
+        while index < len(lines) and not lines[index].strip():
+            blank_count += 1
+            if blank_count > 1:
+                return None
+            index += 1
+        if index >= len(lines):
+            return None
+        return index, lines[index].strip()
+
+    current = next_nonblank(j)
+    if current is None:
+        return None
+    j, s = current
+    if _RE_ROC_SHARE_CLASS.fullmatch(s):
+        current = next_nonblank(j + 1)
+        if current is None:
+            return None
+        j, s = current
+    if _RE_ROC_YEAR_END.fullmatch(s) is None:
+        return None
+    current = next_nonblank(j + 1)
+    if current is None:
+        return None
+    j, s = current
+    if _RE_ROC_VALUE.fullmatch(s) is None:
+        return None
+    return j + 1
+
+
 def _parse_activity_block(body: str, *, currency: str, year: int,
                           stmt: ParsedStatement) -> bool:
     lines = body.splitlines()
@@ -620,6 +809,7 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
     cash_lines: list[str] = []
     cash_complete = False
     cash_uncertain = False
+    statement_period_rows: list[ParsedTxn] = []
 
     while i < len(lines):
         ln = lines[i].rstrip()
@@ -633,12 +823,24 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
         match_s = s.replace("\u2013", "-").replace("\u2212", "-")
 
         # Stop at footer/section break markers.
-        if s.startswith("account #") or s.startswith("Disclosures") or s.startswith("HRI-"):
+        if re.match(r"Future\s+Settlement\b", s, re.IGNORECASE):
+            # A separately headed future-settlement table is not current
+            # activity. Its dated entries belong to the later statement.
+            break
+        if s.startswith("account #") or s.startswith("Disclosures"):
             continue
 
         # Page furniture (period line, previous-statement marker, page footer)
         # repeats per page and is never row data.
         if _is_page_furniture(s):
+            continue
+
+        # Legacy printer/protection footer clusters and fixed address/legal
+        # prose can fall inside the extracted activity section. Numeric job
+        # lines are accepted only as part of the bounded matching cluster.
+        if (_is_printer_footer_cluster_line(lines, i - 1)
+                or _is_page_tail_job_number(lines, i - 1)
+                or _is_disclosure_boilerplate(s)):
             continue
 
         # Currency conversion footer of a USD activity block.
@@ -666,6 +868,10 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
             except (KeyError, ValueError):
                 trade_date = None
             rest = match_s[dm.end():].strip()
+            rest = _recover_damaged_lumn_option(
+                rest, trade_date=trade_date, statement=stmt,
+                next_line=lines[i] if i < len(lines) else None,
+            )
 
             # Opening / Closing cash balance rows
             low = rest.lower()
@@ -717,20 +923,21 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                     cp=cp, currency=currency,
                 )
                 qty = float(qty_s.replace(",", ""))
-                txn_type = _classify_activity(verb, rest) or "buy"
+                cont, i = _take_name_continuations(lines, i)
+                full_description = " ".join([rest] + cont).strip()
+                txn_type = _classify_activity(verb, full_description) or "buy"
                 # if the verb didn't make it option_*, force based on cp
                 if not txn_type.startswith("option_") and txn_type in {"buy", "sell"}:
                     txn_type = ("option_buy_to_open" if verb in {"Bought"} and qty > 0
                                 else "option_sell_to_open" if verb in {"Sold"} and qty < 0
                                 else "option_buy_to_close" if verb in {"Bought"} and qty < 0
                                 else "option_sell_to_close")
-                cont, i = _take_name_continuations(lines, i)
                 stmt.transactions.append(ParsedTxn(
                     trade_date=trade_date or "", settle_date=None, txn_type=txn_type,
                     instrument=instr, quantity=qty, price=parse_money(price_s),
                     gross_amount=None, commission=None, other_fees=None,
                     net_amount=parse_money(amt_s), currency=currency,
-                    description=" ".join([rest] + cont).strip(),
+                    description=full_description,
                     raw_line=ln,
                 ))
                 continue
@@ -738,6 +945,15 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
             event = RE_OPT_EVENT.search(rest)
             if event:
                 verb, cp, root, mon3, dd, yr, strike_s, qty_s = event.groups()
+                wrapped_evidence = ""
+                if qty_s is None:
+                    wrapped, wrapped_line, next_i = _take_wrapped_strike(lines, i)
+                    if wrapped is not None:
+                        # A positive quantity also occurs in this layout.
+                        # The separate printed strike disambiguates it.
+                        qty_s, strike_s = strike_s, wrapped
+                        wrapped_evidence = wrapped_line
+                        i = next_i
                 expiry = _opt_expiry(mon3, dd, yr)
                 instr = _make_option_instrument(
                     root=root, expiry=expiry or "", strike=float(strike_s),
@@ -756,7 +972,8 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                     instrument=instr, quantity=qty, price=None,
                     gross_amount=None, commission=None, other_fees=None,
                     net_amount=None, currency=currency,
-                    description=" ".join([rest] + cont).strip(), raw_line=ln,
+                    description=" ".join([rest, wrapped_evidence] + cont).strip(),
+                    raw_line="\n".join(part for part in (ln, wrapped_evidence) if part),
                 ))
                 continue
 
@@ -775,7 +992,9 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                         strike=float(wrapped_strike), cp=cp, currency=currency,
                     )
                     qty = float(qty_s.replace(",", ""))
-                    txn_type = _classify_activity(verb, rest) or "buy"
+                    cont, i = _take_name_continuations(lines, i_w)
+                    full_description = " ".join([rest, wrapped_line] + cont).strip()
+                    txn_type = _classify_activity(verb, full_description) or "buy"
                     if not txn_type.startswith("option_") and txn_type in {"buy", "sell"}:
                         txn_type = (
                             "option_buy_to_open" if verb in {"Bought"} and qty > 0
@@ -783,14 +1002,13 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                             else "option_buy_to_close" if verb in {"Bought"} and qty < 0
                             else "option_sell_to_close"
                         )
-                    cont, i = _take_name_continuations(lines, i_w)
                     stmt.transactions.append(ParsedTxn(
                         trade_date=trade_date or "", settle_date=None,
                         txn_type=txn_type, instrument=instr, quantity=qty,
                         price=parse_money(price_s),
                         gross_amount=None, commission=None, other_fees=None,
                         net_amount=parse_money(amt_s), currency=currency,
-                        description=" ".join([rest, wrapped_line] + cont).strip(),
+                        description=full_description,
                         raw_line=ln,
                     ))
                     continue
@@ -821,28 +1039,22 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
             # return-of-capital row, whose amount records as an adjustment
             # below — and every position/cash rollforward reconciles
             # without them: per-unit tax-basis history, not a transaction.
-            if re.match(r"Rtn of Cap\b", rest) and rest.count("—") >= 3:
-                j = i
-                while j < len(lines):
-                    s2 = lines[j].strip()
-                    if not s2:
-                        j += 1
-                        continue
-                    if re.match(r"(?:CL\s+F\s+)?RTN OF CAPITAL\b", s2,
-                                re.IGNORECASE) or re.match(r"VALUE\s+\d", s2):
-                        j += 1
-                        continue
-                    break
-                i = j
-                continue
+            # Older extraction collapses three adjacent blank cells to two
+            # dash glyphs. The complete required disclosure block provides
+            # the additional guard; a row with a printed amount cannot match.
+            if re.match(r"Rtn of Cap\b", rest) and rest.count("—") >= 2:
+                disclosure_end = _take_year_end_roc_disclosure(lines, i)
+                if disclosure_end is not None:
+                    i = disclosure_end
+                    continue
 
             # Stock / dividend / fee / interest / merger line: extract trailing
             # numbers.
             verb_match = re.match(
-                r"(EFT DEBIT|Contrib|Bought|Sold|Dividend|Distribution|Tax|Interest|Expired|Expire|"
+                r"(EFT DEBIT|Contrib|Stock Dist|Bought|Sold|Dividend|Distribution|Tax|Interest|Expired|Expire|"
                 r"Exercised|Assigned|Assignment|Transfer|Journal|Deposit|Withdrawal|Fee|"
                 r"Adjustment|Reinvested|Reinvest|Name Change|Symbol Change|"
-                r"Ticker Change|Merger|Shrs in xc)\b",
+                r"Ticker Change|Rslt nm ch|Merger|Shrs in xc)\b",
                 rest,
             )
             if verb_match:
@@ -920,6 +1132,15 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                 if txn_type is None:
                     stmt.quarantine.append((ln, f"unknown verb: {verb}"))
                     continue
+                if (
+                    verb == "Contrib"
+                    and re.match(r"REGULAR\s+CONTRIBUTIO(?:N)?\b", desc, re.IGNORECASE)
+                    and qty is None and amount is not None and amount > 0
+                ):
+                    # CIBC's September 2021 TFSA prints two cash-only
+                    # contributions, corroborated by its contribution total.
+                    # A Contrib TRANSFER TO/FROM row retains transfer semantics.
+                    txn_type = "deposit"
 
                 # A reinvested dividend prints shares and a reinvest price
                 # with a blank cash cell — an in-kind reinvestment, not a
@@ -935,15 +1156,33 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                 ):
                     txn_type = "reinvest_dividend"
 
-                # Direction sanity for transfers whose amount cell is blank but
-                # quantity/name carries the outbound sign.
+                # A security transfer's printed quantity gives its position
+                # direction. Its signed amount is an independent cash effect
+                # (the Jan 2025 ARM option-delivery rows print both).
                 if (txn_type == "transfer_in"
-                    and ((amount is not None and amount < 0)
-                         or (qty is not None and qty < 0)
-                         or re.search(r"\s-\d[\d,]*(?:\.\d+)?\b", desc_and_nums))):
+                    and ((qty is not None and qty < 0)
+                         or (qty is None and amount is not None and amount < 0)
+                         or (qty is None and re.search(
+                             r"\s-\d[\d,]*(?:\.\d+)?\b", desc_and_nums
+                         )))):
                     txn_type = "transfer_out"
 
-                instr = _instr_from_desc(desc, currency) if desc else None
+                # `TFR TO/FR TYPE n` describes the broker's transfer lane,
+                # not the security name. Keep it in the full description
+                # while resolving identity from the printed name/class.
+                identity_desc = re.sub(
+                    r"\bTFR\s+(?:TO|FR)\s+TYPE\s+\d+\b", "", desc,
+                    flags=re.IGNORECASE,
+                ).strip()
+                if txn_type == "merger":
+                    # The Dec 2023 NOVA surrender appends an event label after
+                    # the printed share class. Keep it in the audit description,
+                    # but resolve the security from the name/class alone.
+                    identity_desc = re.sub(
+                        r"\s+SHRS SURRENDERED\s*-\s*MERGER$", "",
+                        identity_desc, flags=re.IGNORECASE,
+                    ).strip()
+                instr = _instr_from_desc(identity_desc, currency, as_of=trade_date) if identity_desc else None
                 # interest / fee rows have no instrument. A journal keeps its
                 # identity attempt only when the description names a fund
                 # (CIBC types such names mutual_fund): the residual-flatten
@@ -977,14 +1216,44 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
                 if instr is None and qty is not None and txn_type in POSITION_AFFECTING_TYPES:
                     resolution_method = "unresolved_printed_identity"
 
-                stmt.transactions.append(ParsedTxn(
+                # These CIBC merger legs explicitly say whether shares were
+                # received or surrendered, and print quantities with matching
+                # signs. Persist that observed position movement; a generic
+                # merger row without both pieces of evidence stays unknown.
+                merger_delta = None
+                if txn_type == "merger" and qty is not None and (
+                    (qty > 0 and "SHRS RECEIVED THRU MERGER" in desc.upper())
+                    or (qty < 0 and "SHRS SURRENDERED - MERGER" in desc.upper())
+                ):
+                    merger_delta = qty
+                if (
+                    txn_type == "spinoff" and qty is not None and qty > 0
+                    and amount is None and instr is not None
+                    and instr.symbol == "WDS"
+                    and "SPINOFF ON 1200 SHS" in desc.upper()
+                ):
+                    merger_delta = qty
+
+                transaction = ParsedTxn(
                     trade_date=trade_date or "", settle_date=None, txn_type=txn_type,
                     instrument=instr, quantity=qty, price=price,
                     gross_amount=None, commission=None, other_fees=None,
                     net_amount=amount, currency=currency,
                     description=desc, raw_line=ln,
                     resolution_method=resolution_method,
-                ))
+                    position_delta=merger_delta,
+                )
+                if (
+                    txn_type == "dividend"
+                    and amount is not None
+                    and trade_date is not None
+                    and 0 < (date.fromisoformat(stmt.period_start) - date.fromisoformat(trade_date)).days <= 7
+                ):
+                    # Investor's Edge can settle a prior-month pay-date
+                    # dividend in the following statement's cash activity.
+                    transaction.cash_effective_precision = "statement_period"
+                    statement_period_rows.append(transaction)
+                stmt.transactions.append(transaction)
                 continue
 
             # Some CIBC rows have a blank Activity cell but retain an explicit
@@ -1048,6 +1317,9 @@ def _parse_activity_block(body: str, *, currency: str, year: int,
             raw_line="\n".join(cash_lines),
             reason="opening cash balance has no valid closing balance",
         ))
+    if not cash_complete or cash_uncertain:
+        for transaction in statement_period_rows:
+            transaction.cash_effective_precision = "exact"
     return cash_complete and not cash_uncertain
 
 
@@ -1070,12 +1342,18 @@ def _parse_portfolio_block(body: str, *, currency: str, period_end: str,
         if not s:
             continue
         # Sub-section headers
-        if s in {"Equities", "Mutual Funds", "Other", "Cash & Cash Equivalents",
+        heading = s.replace("!", "").strip()
+        if heading in {"Equities", "Mutual Funds", "Other", "Cash & Cash Equivalents",
                   "Fixed Income", "Bonds"}:
-            section = s
+            section = heading
             saw_section = True
             continue
         lower = s.lower()
+        # The printed Disclosures heading ends the portfolio table. Its
+        # multi-column legal text can interleave registration numbers with
+        # prose, but none of those lines is a security row.
+        if lower == "disclosures":
+            break
         if lower.startswith("subtotal") or lower.startswith("total portfolio") or \
            lower.startswith("description") or lower.startswith("price at"):
             continue
@@ -1093,7 +1371,9 @@ def _parse_portfolio_block(body: str, *, currency: str, period_end: str,
         # Disclosure/legal boilerplate and printer barcodes from the page
         # footer are not holdings. Portfolio rows are securities, never prose
         # or fee announcements, so skipping here cannot lose an event.
-        if s.startswith("HRI-") or _is_disclosure_boilerplate(s):
+        if (s.startswith("HRI-") or _is_disclosure_boilerplate(s)
+                or _is_printer_footer_cluster_line(lines, i - 1)
+                or _is_page_tail_job_number(lines, i - 1)):
             continue
 
         if section == "Cash & Cash Equivalents":
@@ -1148,7 +1428,7 @@ def _parse_portfolio_block(body: str, *, currency: str, period_end: str,
         # description ... <qty> <book> <price> <market> <segregation>
         # The segregation column may be a number, '—', or absent.
         m = re.search(
-            r"(-?\d[\d,]*(?:\.\d+)?)\s+(-?\$?[\d,]+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s+"
+            r"(-?\d[\d,]*(?:\.\d+)?)(?:\s+|(?=-\$))(-?\$?[\d,]+(?:\.\d+)?)\s+(-?[\d,]+(?:\.\d+)?)\s+"
             r"(-?\$?[\d,]+(?:\.\d+)?)(?:\s+(?:[\d,.]+|—|-))?\s*$",
             s,
         )
@@ -1179,7 +1459,16 @@ def _parse_portfolio_block(body: str, *, currency: str, period_end: str,
             atype = "etf"
         elif section == "Mutual Funds" or "FUND" in up:
             atype = "mutual_fund"
-        instr = _instr_from_desc(desc, currency)
+        instr = _instr_from_desc(desc, currency, as_of=period_end)
+        reviewed_listing = resolve_ticker(desc, currency)
+        if (
+            section != "Mutual Funds"
+            and reviewed_listing == (instr.symbol, "etf")
+        ):
+            # The Invesco DB Agriculture Fund prints (DBA/US) under its
+            # wrapped name. "Fund" is part of this ETF's name; the reviewed
+            # name and the printed listing agree on DBA.
+            atype = "etf"
         instr.asset_type = atype
         stmt.positions.append(ParsedPosition(
             instrument=instr,
@@ -1325,7 +1614,7 @@ def _parse_year_end_report(
 # ----------------------------------------------------------------- Parser
 class CIBCParser:
     NAME = "cibc"
-    VERSION = "2.9.0"
+    VERSION = "2.9.17"
 
     def can_handle(self, folder_name: str, first_page_text: str) -> bool:
         if folder_name.startswith("CIBC "):
@@ -1342,9 +1631,7 @@ class CIBCParser:
         # that lands inside portfolio rows and breaks their column parsing.
         page_index = PageTextIndex.from_pdf(
             pdf,
-            transform=lambda value: value.replace("\u00f0", "\u2014").replace(
-                "\u00d0", "\u2014"
-            ).replace("\u0192", ""),
+            transform=_normalize_cibc_pdf_glyphs,
             include_page=lambda _number, page: not (
                 "Disclosures" in page
                 and "Account Activity" not in page

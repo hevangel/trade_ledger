@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS instruments (
     asset_type       TEXT NOT NULL CHECK (asset_type IN
                        ('equity','etf','option','bond','mutual_fund','cash','other')),
     symbol           TEXT NOT NULL,               -- e.g. AAPL, BNS.TO, SPY
+    listing_start_date TEXT,                     -- reviewed ticker-generation discriminator
     exchange         TEXT,                        -- NYSE, NASDAQ, TSX, TSXV...
     currency         TEXT NOT NULL REFERENCES currencies(code),
     name             TEXT,                        -- "Apple Inc."
@@ -475,6 +476,8 @@ CREATE TABLE IF NOT EXISTS transactions (
     cash_effective_date TEXT CHECK (cash_effective_date IS NULL OR
                          (length(cash_effective_date) = 10
                           AND cash_effective_date GLOB '????-??-??')),
+    cash_effective_precision TEXT NOT NULL DEFAULT 'exact' CHECK
+                         (cash_effective_precision IN ('exact','statement_period')),
     currency           TEXT NOT NULL REFERENCES currencies(code),
 
     -- For transfer_in / transfer_out / journal: link to the matching event
@@ -504,6 +507,14 @@ CREATE INDEX IF NOT EXISTS idx_txn_type          ON transactions(txn_type);
 CREATE INDEX IF NOT EXISTS idx_txn_statement     ON transactions(statement_id);
 CREATE INDEX IF NOT EXISTS idx_txn_run           ON transactions(ingestion_run_id);
 CREATE INDEX IF NOT EXISTS idx_txn_counterpart   ON transactions(counterpart_txn_id);
+
+-- Each fill retains its printed amount (including NULL). The shared cash
+-- cell is on exactly one fill; this relation carries the printed order proof.
+CREATE TABLE IF NOT EXISTS transaction_cash_groups (
+    transaction_id INTEGER PRIMARY KEY REFERENCES transactions(transaction_id) ON DELETE CASCADE,
+    order_reference TEXT NOT NULL,
+    source_text TEXT NOT NULL
+);
 
 -- A ticker change is a dated relationship, not an alias. The two instrument
 -- rows preserve the symbols printed before and after the effective date.
@@ -783,4 +794,4 @@ CREATE TABLE IF NOT EXISTS schema_meta (
     value            TEXT NOT NULL
 );
 
-INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '11');
+INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', '15');

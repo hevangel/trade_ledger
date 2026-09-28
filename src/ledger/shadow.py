@@ -28,7 +28,8 @@ from .ingest.initials import infer_initials
 from .ingest.pipeline import run_ingest
 from .ingest.reconcile import reconcile_after_ingest
 
-SHADOW_REPORT_VERSION = 2
+SHADOW_REPORT_VERSION = 3
+SEMANTIC_HASH_VERSION = 2
 GENERATED_RECONCILIATION_PREFIX = "recon:v1:"
 
 
@@ -43,6 +44,8 @@ class CuratedState:
     market_symbols: list[dict] = field(default_factory=list)
     journal_pairs: list[dict] = field(default_factory=list)
     ticker_changes: list[dict] = field(default_factory=list)
+    symbol_normalizations: list[dict] = field(default_factory=list)
+    manual_resolutions: list[dict] = field(default_factory=list)
     identifier_lookups: list[dict] = field(default_factory=list)
     initial_positions: list[dict] = field(default_factory=list)
     initial_cash: list[dict] = field(default_factory=list)
@@ -63,6 +66,8 @@ class CuratedState:
             "market_symbols": len(self.market_symbols),
             "journal_pairs": len(self.journal_pairs),
             "ticker_changes": len(self.ticker_changes),
+            "symbol_normalizations": len(self.symbol_normalizations),
+            "manual_resolutions": len(self.manual_resolutions),
             "identifier_lookups": len(self.identifier_lookups),
             "initial_positions": len(self.initial_positions),
             "initial_cash": len(self.initial_cash),
@@ -244,6 +249,21 @@ def export_curated_state(source_db: Path | str) -> CuratedState:
             state.instruments[key] = record
             return key
 
+        if "resolution_source" in _columns(conn, "transactions"):
+            for row in conn.execute("""
+                SELECT t.instrument_id, t.resolution_method, t.resolution_confidence,
+                       e.evidence_key, re.evidence_key AS resolution_evidence_key
+                  FROM transactions t
+                  LEFT JOIN source_evidence e ON e.evidence_id = t.evidence_id
+                  LEFT JOIN source_evidence re ON re.evidence_id = t.resolution_evidence_id
+                 WHERE t.resolution_source = 'manual'
+            """):
+                record = dict(row)
+                record["instrument_key"] = remember_instrument(row["instrument_id"])
+                if not record["evidence_key"] or (row["instrument_id"] is not None and not record["instrument_key"]):
+                    raise ValueError("manual transaction resolution lacks stable source identity; rebuild blocked")
+                state.manual_resolutions.append(record)
+
         alias_columns = _columns(conn, "instrument_aliases")
         if {"instrument_id", "alias", "institution_id"}.issubset(alias_columns):
             rows = conn.execute(
@@ -374,6 +394,14 @@ def export_curated_state(source_db: Path | str) -> CuratedState:
             state.unavailable["ticker_changes"] = (
                 "source ticker-change table has an unsupported schema"
             )
+
+        if _table_exists(conn, "instrument_symbol_normalizations"):
+            for row in conn.execute("SELECT * FROM instrument_symbol_normalizations ORDER BY normalization_id"):
+                record = dict(row)
+                record["canonical_instrument_key"] = remember_instrument(row["canonical_instrument_id"])
+                if row["canonical_instrument_id"] is not None and record["canonical_instrument_key"] is None:
+                    state.unavailable["symbol_normalizations"] = "missing canonical instrument"
+                state.symbol_normalizations.append(record)
 
         lookup_columns = _columns(conn, "instrument_identifier_lookups")
         required_lookup_columns = {
@@ -696,6 +724,7 @@ def import_identity_state(target_db: Path | str, state: CuratedState) -> dict[st
         "market_symbols": 0,
         "journal_pairs": 0,
         "ticker_changes": 0,
+        "symbol_normalizations": 0,
         "identifier_lookups": 0,
     }
     sqlite_db.init_db(target_db)
@@ -719,6 +748,34 @@ def import_identity_state(target_db: Path | str, state: CuratedState) -> dict[st
         for record in state.instruments.values():
             _upsert_instrument_record(conn, record)
             summary["instruments"] += 1
+
+        for rule in state.symbol_normalizations:
+            columns = ["printed_symbol", "canonical_symbol", "asset_type", "currency",
+                       "option_expiry", "option_strike", "option_type", "effective_date",
+                       "resolution_method", "resolution_confidence", "notes", "evidence"]
+            instrument = conn.execute(
+                "SELECT instrument_id FROM instruments WHERE instrument_key = ?",
+                (rule["canonical_instrument_key"],),
+            ).fetchone()
+            identity = ["printed_symbol", "asset_type", "currency", "option_expiry", "option_strike", "option_type"]
+            existing = conn.execute(
+                "SELECT normalization_id FROM instrument_symbol_normalizations WHERE "
+                + " AND ".join(f"{column} IS ?" for column in identity),
+                [rule.get(column) for column in identity],
+            ).fetchone()
+            values = [rule.get(column) for column in columns] + [instrument[0] if instrument else None]
+            if existing:
+                conn.execute(
+                    "UPDATE instrument_symbol_normalizations SET "
+                    + ",".join(f"{column}=?" for column in columns + ["canonical_instrument_id"])
+                    + " WHERE normalization_id=?", values + [existing[0]],
+                )
+            else:
+                conn.execute(
+                    f"INSERT INTO instrument_symbol_normalizations ({','.join(columns)},canonical_instrument_id) "
+                    f"VALUES ({','.join('?' for _ in range(len(columns) + 1))})", values,
+                )
+            summary["symbol_normalizations"] += 1
 
         for alias in state.aliases:
             instrument = conn.execute(
@@ -1207,6 +1264,16 @@ def _content_hash(path: Path | str) -> str:
             except sqlite3.OperationalError:
                 return
 
+        add_rows("symbol_normalizations", """
+            SELECT n.printed_symbol, n.canonical_symbol, n.asset_type, n.currency,
+                   n.option_expiry, n.option_strike, n.option_type, n.effective_date,
+                   n.resolution_method, n.resolution_confidence, n.notes, n.evidence,
+                   i.instrument_key
+              FROM instrument_symbol_normalizations n
+              LEFT JOIN instruments i ON i.instrument_id = n.canonical_instrument_id
+             ORDER BY n.printed_symbol, n.asset_type, n.currency, n.option_expiry,
+                      n.option_strike, n.option_type
+        """)
         if {"source_file_id", "active_ingestion_run_id", "sha256", "parse_status"}.issubset(
             _columns(conn, "source_files")
         ) and {
@@ -1345,7 +1412,8 @@ def _content_hash(path: Path | str) -> str:
                        txn.txn_type, txn.quantity, txn.position_delta,
                        txn.price, txn.gross_amount, txn.commission,
                        txn.other_fees, txn.net_amount, txn.cash_delta,
-                       txn.cash_effective_date, txn.currency, txn.tax_country,
+                       txn.cash_effective_date, txn.cash_effective_precision,
+                       txn.currency, txn.tax_country,
                        txn.tax_rate, txn.resolution_method,
                        txn.resolution_confidence, resolution_evidence.evidence_key
                   FROM transactions txn
@@ -1751,6 +1819,27 @@ def _build_one(
     sqlite_db.init_db(stage_db)
     imported_identity = import_identity_state(stage_db, state)
     ingest_summary = rebuild_runner(stage_db, statements_dir, repo_root, log_dir) or {}
+    with sqlite_db.session(stage_db) as conn:
+        for record in state.manual_resolutions:
+            matches = conn.execute(
+                "SELECT t.transaction_id FROM transactions t JOIN source_evidence e USING(evidence_id) "
+                "WHERE e.evidence_key=?", (record["evidence_key"],),
+            ).fetchall()
+            if len(matches) != 1:
+                raise ValueError("manual resolution source cannot be uniquely mapped; staged build retained")
+            instrument = conn.execute("SELECT instrument_id FROM instruments WHERE instrument_key=?",
+                                      (record["instrument_key"],)).fetchone()
+            if record["instrument_key"] and instrument is None:
+                raise ValueError("manual resolution instrument is missing; staged build retained")
+            evidence = conn.execute("SELECT evidence_id FROM source_evidence WHERE evidence_key=?",
+                                    (record["resolution_evidence_key"],)).fetchone()
+            if record["resolution_evidence_key"] and evidence is None:
+                raise ValueError("manual resolution supporting evidence is missing; staged build retained")
+            conn.execute("""
+                UPDATE transactions SET instrument_id=?, resolution_method=?, resolution_confidence=?,
+                    resolution_source='manual', resolution_evidence_id=? WHERE transaction_id=?
+            """, (instrument[0] if instrument else None, record["resolution_method"],
+                  record["resolution_confidence"], evidence[0] if evidence else None, matches[0][0]))
     imported_initials = import_manual_initials(stage_db, state)
     inferred_initials = infer_initials(stage_db)
     # Rebuild generated equations after all trusted anchors exist. This leaves
@@ -1898,6 +1987,7 @@ def build_shadow(
     }
     report = {
         "report_version": SHADOW_REPORT_VERSION,
+        "semantic_hash_version": SEMANTIC_HASH_VERSION,
         "source_db_name": source.name,
         "target_db_name": target.name,
         "source_content_hash": _content_hash(source),

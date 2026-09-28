@@ -5,10 +5,10 @@ and TD statements. It extracts read-only PDFs into a native-currency SQLite
 ledger, combines them with public market data in DuckDB, and exposes a FastAPI
 backend plus a React dashboard.
 
-> **Data-quality status (2026-07-18):** the app and GUI run, the CLI persists
-> scoped month-end reconciliation results, and a parser-v2 shadow ledger has
-> passed a double-build comparison. The live database has not been cut over, so
-> do not treat it as fully reconciled. See [Current state](spec/CURRENT-STATE.md)
+> **Data-quality status (2026-09-09):** the live ledger runs through July 2026
+> and still has unresolved source-review findings. Investor totals now distinguish
+> complete valuations from partial subtotals. The current repair candidate is
+> staged under `temp/`; no new live cutover has occurred. See [Current state](spec/CURRENT-STATE.md)
 > and the [implementation plan](plan/EXTRACTION_RECONCILIATION_REFACTOR.md).
 
 ## Architecture at a glance
@@ -136,8 +136,10 @@ read-only, so the application safety rule still applies).
 
 ## GUI
 
-The current tabs are Transactions, Monthly, Performance, Research,
-Visualisations, Verify extraction, and Settings. Verify renders the original
+The default Verify extraction page includes collapsible native-currency summaries,
+statement/price dates, a source-review queue, and holdings/transaction CSV downloads.
+The other tabs are Transactions, Monthly, Performance, Research,
+Visualisations and Settings. Verify renders the original
 PDF pages owned by the selected logical statement beside parsed rows and
 highlights persisted evidence rectangles. Parsed financial rows come first;
 dual-currency statements group those rows by native currency, and printed

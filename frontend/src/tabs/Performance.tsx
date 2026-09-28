@@ -1,11 +1,13 @@
 import { useQuery } from "@tanstack/react-query";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import Plot from "react-plotly.js";
 import { api } from "../api";
 import { usePortfolio } from "../portfolio";
 import { SmartSelect } from "../SmartSelect";
 import { plotlyTheme } from "../theme";
 import { useI18n } from "../i18n";
+import { accountScope } from "../accountScope";
+import { accountValueChange as rebase } from "../valuation";
 
 type Period = "1d" | "1w" | "1m" | "3m" | "6m" | "1y" | "3y" | "5y" | "10y" | "max" | "custom";
 const PERIODS: Period[] = ["1d", "1w", "1m", "3m", "6m", "1y", "3y", "5y", "10y", "max", "custom"];
@@ -37,7 +39,7 @@ function periodStart(p: Period): string {
 }
 
 export default function Performance() {
-  const { activeAccountIds, config } = usePortfolio();
+  const { activeAccountIds, accounts, config } = usePortfolio();
   const { t } = useI18n();
   const hideMoney = !!config?.hide_money;
 
@@ -48,44 +50,40 @@ export default function Performance() {
   const [accountIds, setAccountIds] = useState<string[]>([]);
   const [showCcy, setShowCcy] = useState<"both" | "CAD" | "USD">("both");
   const [normalize, setNormalize] = useState(false);  // show % rebased to start
-  const [benchmark, setBenchmark] = useState("");
+  const [allAccounts, setAllAccounts] = useState(false);
+  const scope = accountScope(accounts, activeAccountIds, accountIds, institutions, allAccounts);
+  useEffect(() => {
+    setAccountIds(scope.selected);
+    setInstitutions(scope.institutions);
+  }, [JSON.stringify(scope.selected), JSON.stringify(scope.institutions)]);
 
   const totalQ = useQuery({
-    queryKey: ["perfTotal", institutions, accountIds, activeAccountIds],
+    enabled: !!config,
+    queryKey: ["perfTotal", scope.ids],
     queryFn: () => api.perfTotal({
-      institution: institutions,
-      account_id: accountIds.length > 0
-        ? accountIds
-        : activeAccountIds.length > 0 ? activeAccountIds.map(String) : undefined,
+      account_id: scope.ids,
     }),
   });
   const cashQ = useQuery({
-    queryKey: ["perfCash", institutions, accountIds, activeAccountIds],
+    enabled: !!config,
+    queryKey: ["perfCash", scope.ids],
     queryFn: () => api.perfCash({
-      institution: institutions,
-      account_id: accountIds.length > 0
-        ? accountIds
-        : activeAccountIds.length > 0 ? activeAccountIds.map(String) : undefined,
+      account_id: scope.ids,
     }),
   });
   const acctsQ = useQuery({ queryKey: ["accounts"], queryFn: api.accounts });
-  const benchQ = useQuery({
-    queryKey: ["bench", benchmark],
-    queryFn: () => api.prices(benchmark, "D"),
-    enabled: !!benchmark,
-  });
 
   const instOpts = useMemo(() => Array.from(new Set(
-    (acctsQ.data?.rows ?? []).map((a) => a.institution_code)
+    scope.available.map((a) => a.institution_code)
   )).sort().map((c) => ({ value: c, label: c })),
-  [acctsQ.data]);
+  [acctsQ.data, activeAccountIds, allAccounts]);
   const acctOpts = useMemo(() =>
-    (acctsQ.data?.rows ?? []).map((a) => ({
+    scope.available.map((a) => ({
       value: String(a.account_id),
       label: `${a.institution_code} • ${a.account_number}`,
       hint: a.base_currency,
     })),
-  [acctsQ.data]);
+  [acctsQ.data, activeAccountIds, allAccounts]);
 
   const start = period === "custom" ? customStart : periodStart(period);
   const end = period === "custom" ? customEnd : "";
@@ -105,7 +103,7 @@ export default function Performance() {
   }, [totalRows, start, end, showCcy]);
 
   const seriesByCcy = useMemo(() => {
-    const m = new Map<string, { x: string[]; y: number[] }>();
+    const m = new Map<string, { x: string[]; y: (number | null)[] }>();
     for (const r of filteredTotal) {
       const s = m.get(r.currency) || { x: [], y: [] };
       s.x.push(r.as_of_date);
@@ -143,59 +141,40 @@ export default function Performance() {
 
   const fxPairs = (totalQ.data?.usd_cad ?? []) as [string, number][];
   const combinedSeries = useMemo(() => {
-    if (fxPairs.length === 0) return null;
-    const byDate = new Map<string, { cad: number; usd: number }>();
+    if (fxPairs.length === 0 || showCcy !== "both") return null;
+    const byDate = new Map<string, { cad: number; usd: number; complete: boolean }>();
     for (const r of filteredTotal) {
-      const entry = byDate.get(r.as_of_date) || { cad: 0, usd: 0 };
-      if (r.currency === "USD") entry.usd += r.market_value;
-      else if (r.currency === "CAD") entry.cad += r.market_value;
+      const entry = byDate.get(r.as_of_date) || { cad: 0, usd: 0, complete: true };
+      if (r.market_value == null || !["CAD", "USD"].includes(r.currency)) entry.complete = false;
+      if (r.currency === "USD") entry.usd += r.market_value ?? 0;
+      else if (r.currency === "CAD") entry.cad += r.market_value ?? 0;
       byDate.set(r.as_of_date, entry);
     }
     const x: string[] = [];
-    const y: number[] = [];
+    const y: (number | null)[] = [];
     for (const [iso, entry] of Array.from(byDate.entries()).sort(([a], [b]) => a.localeCompare(b))) {
       let rate: number | null = null;
       for (const [d, r] of fxPairs) {
         if (d <= iso) rate = r;
         else break;
       }
-      if (rate == null) continue;
       x.push(iso);
-      y.push(entry.cad + entry.usd * rate);
+      y.push(rate == null || !entry.complete ? null : entry.cad + entry.usd * rate);
     }
     return x.length ? { x, y } : null;
-  }, [filteredTotal, fxPairs]);
+  }, [filteredTotal, fxPairs, showCcy]);
 
-  const benchTrace = useMemo(() => {
-    if (!benchmark) return null;
-    const rowsB = (benchQ.data?.rows ?? []).filter((r: any) => {
-      if (r.trade_date < chartStart) return false;
-      if (end && r.trade_date > end) return false;
-      return true;
-    });
-    if (rowsB.length < 2) return null;
-    const base = Number(rowsB[0].adj_close ?? rowsB[0].close);
-    if (!base) return null;
-    return {
-      x: rowsB.map((r: any) => r.trade_date),
-      y: rowsB.map((r: any) => (Number(r.adj_close ?? r.close) / base - 1) * 100),
-    };
-  }, [benchmark, benchQ.data, chartStart, end]);
-
-  const effectiveNormalize = normalize || hideMoney || !!benchmark;
-  const lastFx = fxPairs.length ? fxPairs[fxPairs.length - 1] : null;
+  const effectiveNormalize = normalize || hideMoney;
+  const lastFx = fxPairs.filter(([d]) => d <= (filteredTotal.at(-1)?.as_of_date || chartEnd)).at(-1);
+  const latestTotals = filteredTotal.filter(r => r.as_of_date === filteredTotal.at(-1)?.as_of_date);
 
   const theme = plotlyTheme();
 
-  function rebase(y: number[]): number[] {
-    if (y.length === 0) return y;
-    const base = y[0] || 1;
-    return y.map((v) => (v / base - 1) * 100);
-  }
 
   return (
     <>
       <div className="filters">
+        <label><input type="checkbox" checked={allAccounts} onChange={e => setAllAccounts(e.target.checked)} />{t("investor.all_accounts")}</label>
         {PERIODS.map((p) => (
           <button key={p} className={p === period ? "active" : ""}
                   onClick={() => setPeriod(p)}>{t(`period.${p}`)}</button>
@@ -220,21 +199,21 @@ export default function Performance() {
           <input type="checkbox" checked={normalize || hideMoney}
                  disabled={hideMoney}
                  onChange={(e) => setNormalize(e.target.checked)} />
-          &nbsp;Show as % from start{hideMoney ? " (forced by config)" : ""}
+          &nbsp;{t("investor.value_change")}
         </label>
-        <label>{t("performance.benchmark_overlay")}:&nbsp;
-          <select value={benchmark} onChange={(e) => setBenchmark(e.target.value)}>
-            <option value="">—</option>
-            {["SPY", "QQQ", "VTI", "ACWI", "DIA", "IWM", "TLT", "GLD"].map((b) =>
-              <option key={b} value={b}>{b}</option>
-            )}
-          </select>
-        </label>
-        {benchmark && <span className="muted">(%)</span>}
       </div>
 
       <div className="card">
-        <h3>{t("performance.native_value")}{effectiveNormalize ? " — % change" : ""}</h3>
+        {totalQ.isLoading && <p role="status">{t("investor.loading")}</p>}
+        {totalQ.isError && <p role="alert">{t("investor.error")}</p>}
+        {!totalQ.isLoading && !totalQ.isError && !filteredTotal.length && <p>{t("investor.empty")}</p>}
+        <p className="muted">{t("investor.performance_note")}</p>
+        <div className="kv">{latestTotals.map(row => <span key={row.currency}>
+          <strong>{row.currency} · {row.as_of_date}</strong>: {row.market_value == null ? t("investor.partial") : t("th.market_value")} {hideMoney ? "••••" : (row.market_value ?? row.known_value).toLocaleString(undefined, {maximumFractionDigits: 2})}
+          {" · "}{t("investor.coverage")}: {row.valued_count}/{row.holding_count}
+          {!!row.reasons.length && <details><summary>{t("investor.details")}</summary>{row.reasons.join(", ")}</details>}
+        </span>)}</div>
+        <h3>{effectiveNormalize ? t("investor.value_change") : t("performance.native_value")}</h3>
         <Plot
           data={[
             ...Array.from(seriesByCcy.entries()).map(([ccy, s]) => ({
@@ -252,14 +231,6 @@ export default function Performance() {
               mode: "lines" as const,
               line: { width: 2, dash: "dot" as const },
             }] : []),
-            ...(benchTrace ? [{
-              type: "scatter" as const,
-              name: `${benchmark} (%)`,
-              x: benchTrace.x,
-              y: benchTrace.y,
-              mode: "lines" as const,
-              line: { width: 1.5, dash: "dash" as const, color: "#f0a020" },
-            }] : []),
           ]}
           layout={{
             paper_bgcolor: theme.paper_bgcolor, plot_bgcolor: theme.plot_bgcolor,
@@ -267,7 +238,7 @@ export default function Performance() {
             xaxis: { gridcolor: theme.xaxis_gridcolor, title: "Date", range: [chartStart, chartEnd] },
             yaxis: {
               gridcolor: theme.yaxis_gridcolor,
-              title: effectiveNormalize ? "% change" : "Market value",
+              title: effectiveNormalize ? t("investor.value_change") : t("th.market_value"),
               ticksuffix: effectiveNormalize ? "%" : "",
             },
             height: 380,

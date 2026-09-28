@@ -439,16 +439,17 @@ def _transaction(
     quantity: float | None,
     position_delta: float | None,
     cash_delta: float | None,
-    cash_effective_date: str,
+    cash_effective_date: str | None,
     currency: str,
+    cash_effective_precision: str = "exact",
 ) -> None:
     conn.execute(
         """
         INSERT INTO transactions(
             account_id, statement_id, trade_date, txn_type, instrument_id,
             quantity, position_delta, net_amount, cash_delta,
-            cash_effective_date, currency
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            cash_effective_date, cash_effective_precision, currency
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             account_id,
@@ -461,9 +462,61 @@ def _transaction(
             cash_delta,
             cash_delta,
             cash_effective_date,
+            cash_effective_precision,
             currency,
         ),
     )
+
+
+def test_statement_period_cash_is_uncertain_only_inside_owning_period(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        account_id = _account(conn)
+        december = _statement(conn, account_id, "2023-12")
+        january = _statement(conn, account_id, "2024-01")
+        seed_cash(
+            conn,
+            statement_id=december,
+            currency="CAD",
+            opening_balance=100,
+            closing_balance=100,
+        )
+        seed_cash(
+            conn,
+            statement_id=january,
+            currency="CAD",
+            opening_balance=100,
+            closing_balance=110,
+        )
+        _transaction(
+            conn,
+            account_id=account_id,
+            statement_id=january,
+            trade_date="2023-12-31",
+            txn_type="dividend",
+            instrument_id=None,
+            quantity=None,
+            position_delta=0,
+            cash_delta=10,
+            cash_effective_date=None,
+            cash_effective_precision="statement_period",
+            currency="CAD",
+        )
+
+    before = next(row for row in holdings_at("2023-12-31", path=db_path)
+                  if row["asset_type"] == "cash")
+    within = next(row for row in holdings_at("2024-01-15", path=db_path)
+                  if row["asset_type"] == "cash")
+    closing = next(row for row in holdings_at("2024-01-28", path=db_path)
+                   if row["asset_type"] == "cash")
+
+    assert before["quantity"] == 100
+    assert "statement_period_cash_timing" not in before["quality_warnings"]
+    assert within["quantity"] == 100
+    assert "statement_period_cash_timing" in within["quality_warnings"]
+    assert closing["quantity"] == 110
+    assert "statement_period_cash_timing" not in closing["quality_warnings"]
 
 
 def _seed_reconciled_position_result(conn, *, account_id: int, instrument_id: int) -> None:
@@ -703,13 +756,11 @@ def test_performance_stops_forward_filling_stale_accounts(tmp_path):
         if row["as_of_date"] == date.today().isoformat() and row["currency"] == "CAD"
     ]
 
-    assert current == [
-        {
-            "as_of_date": date.today().isoformat(),
-            "currency": "CAD",
-            "market_value": 100.0,
-        }
-    ]
+    assert len(current) == 1
+    assert current[0]["market_value"] is None
+    assert current[0]["known_value"] == 100.0
+    assert current[0]["missing_count"] == 1
+    assert "expired_checkpoint" in current[0]["reasons"]
 
 
 def test_unscoped_movements_are_not_fanned_out_across_complete_scopes(tmp_path):
@@ -935,6 +986,29 @@ def test_option_does_not_share_equity_quote_when_both_have_same_root(tmp_path):
     assert option["market_price"] == 5.0
     assert option["market_value"] == 5.0
     assert option["price_status"] == "stale_checkpoint"
+
+
+def test_reused_ticker_does_not_price_an_unmapped_generation(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    market_path = tmp_path / "market.duckdb"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        account = _account(conn)
+        statement = _statement(conn, account, "2024-01")
+        old = sqlite_db.upsert_instrument(conn, asset_type="equity", symbol="AA", currency="USD")
+        new = sqlite_db.upsert_instrument(conn, asset_type="equity", symbol="AA", currency="USD",
+                                         listing_start_date="2016-11-01", market_symbol="AA")
+        for instrument in (old, new):
+            seed_position(conn, statement_id=statement, instrument_id=instrument,
+                          quantity=5, currency="USD")
+    with duckdb.connect(str(market_path)) as market:
+        market.execute("CREATE TABLE daily_prices(symbol VARCHAR, close DOUBLE, adj_close DOUBLE, trade_date DATE)")
+        market.execute("INSERT INTO daily_prices VALUES ('AA', 12, 12, '2024-02-10')")
+    rows = holdings_at("2024-02-15", path=db_path, market_path=market_path)
+    old_row = next(r for r in rows if r["instrument_key"] == "ik1|EQUITY|AA|USD")
+    new_row = next(r for r in rows if r["instrument_key"] == "ik1|EQUITY|AA|USD|LISTED|2016-11-01")
+    assert old_row["market_price"] is None and old_row["price_status"] == "unpriced"
+    assert new_row["market_price"] == 12 and new_row["market_value"] == 60
 
 
 def test_monthly_diff_preserves_cad_usd_identity_and_consumers_share_holdings(tmp_path, monkeypatch):

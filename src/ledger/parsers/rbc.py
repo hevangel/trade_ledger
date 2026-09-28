@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 
 from ..pdf_text import PdfText
@@ -94,14 +94,28 @@ RE_RBC_OPT_POS = re.compile(
     # Older RBC statements lose the space between the verb and the root in
     # text extraction ("CALLSHOP", "CALL.NTR"); the optional space keeps them
     # parseable while the six-number tail still guards against false hits.
-    r"^(CALL|PUT)\s*\.?([A-Z]{1,6})\s+(\d{2}/\d{2}/\d{2})\s+(\d+(?:\.\d+)?)\s+"
-    r"(-?\d[\d,]*-?)\s+(\d+(?:\.\d+)?)\s+(-?\$?[\d,]+(?:\.\d+)?-?)\s*[#²³¤*]?\s+"
+    r"^(CALL|PUT)\s*\.?([A-Z]{1,6}\d?)\s+(\d{2}/\d{2}/\d{2})\s+(\d+(?:\.\d+)?)\s+"
+    r"(-?\d[\d,]*-?)\s+(\d+(?:\.\d+)?)\s+(-?\$?[\d,]+(?:\.\d+)?-?)\s*[#²³¤*�]?\s+"
     r"(-?\$?[\d,]+(?:\.\d+)?-?)"
+)
+RE_RBC_UNPRICED_OPT_POS = re.compile(
+    r"^(CALL|PUT)\s*\.?([A-Z]{1,6}\d?)\s+(\d{2}/\d{2}/\d{2})\s+(\d+(?:\.\d+)?)\s+"
+    r"(-?\d[\d,]*-?)\s+(UNPRICED)\s+(-?\$?[\d,]+(?:\.\d+)?-?)"
+    r"(?:\s+(-?\$?[\d,]+(?:\.\d+)?-?))?\s*$"
 )
 
 # Activity option line e.g. "PUT .NTR 09/20/24 75 8" (assignment)
 RE_RBC_OPT_TXN = re.compile(
-    r"\b(CALL|PUT)\s+\.?([A-Z]{1,6})\s+(\d{2}/\d{2}/\d{2})\s+(\d+(?:\.\d+)?)\s+(-?\d[\d,]*-?)"
+    r"\b(CALL|PUT)\s*\.?([A-Z]{1,6}\d?)\s+(\d{2}/\d{2}/\d{2})\s+(\d+(?:\.\d+)?)\s+(-?\d[\d,]*-?)"
+)
+
+# A stock/ETF trade can contain a meaningful number in its printed name
+# ("ISHARES 20 PLUS YEAR ..."). Locate the quantity/price/amount tail as one
+# three-column unit rather than treating the first number as the tail.
+RE_SECURITY_FINANCIAL_TAIL = re.compile(
+    r"\s+[+-]?\$?\d[\d,]*(?:\.\d+)?-?\s+"
+    r"\$?[+-]?\d[\d,]*(?:\.\d+)?-?\s+"
+    r"\$?[+-]?\d[\d,]*(?:\.\d+)?-?(?:\s|$)"
 )
 
 ACT_VERBS = {
@@ -128,7 +142,14 @@ ACT_VERBS = {
     "DEPOSIT": "deposit",
     "CONTRIBUTION": "deposit",
     "RETURN OF CAPITAL": "return_of_capital",
+    # RBC prints the abbreviated verb on prior-year book-cost adjustments:
+    # "DEC. 31 RTC <FUND WRAP>" over "<YYYY> RETURN OF CAPITAL" /
+    # "ADJUSTMENT TO BOOK COST" / "$<amount>" (2024 tax-year figures posted
+    # on the 2025 statements). Book-cost only — the cash rollforward does
+    # not include them.
+    "RTC": "return_of_capital",
     "NAME CHANGE": "name_change",
+    "NAME CHG": "name_change",
     "SYMBOL CHANGE": "name_change",
     "TICKER CHANGE": "name_change",
     # Corporate-action legs: merger/exchange legs print an in-kind quantity
@@ -459,7 +480,7 @@ def _parse_asset_review(body: str, currency: str, stmt: ParsedStatement) -> bool
         # raw_line keeps the printed row unchanged.
         s = s.replace("#", " ")
 
-        if section == "Other" and (mo := RE_RBC_OPT_POS.match(s)):
+        if section == "Other" and (mo := RE_RBC_OPT_POS.match(s) or RE_RBC_UNPRICED_OPT_POS.match(s)):
             cp, root, ddstr, strike_s, qty_s, mp_s, book_s, mv_s = mo.groups()
             expiry = parse_option_expiry(ddstr)
             instr = ParsedInstrument(
@@ -493,7 +514,7 @@ def _parse_asset_review(body: str, currency: str, stmt: ParsedStatement) -> bool
         # e.g. "CAMECO CORP CCO 3,022 168.410 155,728.83 $508,935.02"
         # Pattern: <name (greedy)> <SYMBOL> <qty> <price> <bookcost> <mktvalue>
         m = re.match(
-            r"^(.+?)\s+([A-Z][A-Z0-9.\-]{0,8})\s+([\d,]+(?:\.\d+)?)\s+([\d,]+(?:\.\d+)?)\s+"
+            r"^(.+?)\s+([A-Z][A-Z0-9.\-]{0,8})\s+(-?[\d,]+(?:\.\d+)?-?)\s+([\d,]+(?:\.\d+)?)\s+"
             r"(-?\$?[\d,]+(?:\.\d+)?-?)\s+(-?\$?[\d,]+(?:\.\d+)?-?)$",
             s,
         )
@@ -516,9 +537,17 @@ def _parse_asset_review(body: str, currency: str, stmt: ParsedStatement) -> bool
                 continue
             trailing = s.split()[-1] if s.split() else ""
             text = s
-            if re.fullmatch(r"-?[\d,]+(?:\.\d+)?-?", trailing):
+            series_name = re.search(r"\b(?:SERIES|SER)\s+\d+$", s)
+            if re.fullmatch(r"-?[\d,]+(?:\.\d+)?-?", trailing) and not series_name:
                 wrapped_qty = parse_money(trailing)
-                if wrapped_qty is None or open_qty is None or wrapped_qty != open_qty:
+                # Under QUANTITY/SEGREGATED the second number is the
+                # segregated subset, not a restatement of total ownership.
+                segregated = (
+                    "SEGREGATED" in body.upper()
+                    and wrapped_qty is not None and open_qty is not None
+                    and 0 <= wrapped_qty <= abs(open_qty)
+                )
+                if wrapped_qty is None or open_qty is None or (wrapped_qty != open_qty and not segregated):
                     stmt.quarantine.append(ParsedQuarantine(
                         raw_line=ln,
                         reason="continuation quantity does not match the holding row",
@@ -569,6 +598,71 @@ def _parse_asset_review(body: str, currency: str, stmt: ParsedStatement) -> bool
     return saw_section
 
 
+def _norm_words(value: str) -> str:
+    return re.sub(r"[^A-Z0-9]+", " ", (value or "").upper()).strip()
+
+
+def _transfer_holding_identity(
+    stmt: ParsedStatement, cleaned: str, currency: str,
+) -> ParsedInstrument | None:
+    """The same-statement holding an account-transfer security row names.
+
+    Transfer rows print a short company name and no ticker, so the parser's
+    name-to-ticker fallback can pick the wrong cross-listing (a CAD
+    statement's Foreign Securities section holds the US listing under the
+    same company name). The statement's own Asset Review is the better
+    witness: when exactly one holding's name extends the row's printed name
+    at a word boundary, the transferred shares are that holding — its book
+    cost matches the row's printed BOOK VALUE.
+    """
+    norm = _norm_words(cleaned)
+    if len(norm) < 4 or not stmt.positions:
+        return None
+    matches = []
+    for position in stmt.positions:
+        instrument = position.instrument
+        if instrument is None or instrument.currency != currency:
+            continue
+        held = _norm_words(instrument.name or instrument.symbol or "")
+        if held == norm or held.startswith(norm + " "):
+            matches.append(instrument)
+    distinct = {
+        (
+            item.asset_type, item.symbol, item.currency, item.exchange,
+            item.option_root, item.option_expiry, item.option_strike,
+            item.option_type, item.option_multiplier,
+        ): item
+        for item in matches
+    }
+    return next(iter(distinct.values())) if len(distinct) == 1 else None
+
+
+def _finish_roc(pending: dict, currency: str) -> ParsedTxn:
+    year0, mn, dd = pending["date_parts"]
+    note_year = pending["year_note"]
+    if pending.get("kind") == "adjustment" and (mn, dd) != (12, 31):
+        # A current-month correction can refer to an earlier tax year in its
+        # note; that year is not the date of the correction itself.
+        note_year = None
+    trade_date = date(note_year or year0, mn, dd).isoformat()
+    return ParsedTxn(
+        trade_date=trade_date,
+        settle_date=None,
+        txn_type=pending.get("kind", "return_of_capital"),
+        instrument=None,
+        quantity=None,
+        price=None,
+        gross_amount=None,
+        commission=None,
+        other_fees=None,
+        net_amount=pending["amount"],
+        currency=currency,
+        description=" | ".join(pending["lines"]),
+        raw_line="\n".join([pending["head"], *pending["folded"]]),
+        cash_delta=0.0 if pending["book_cost"] else None,
+    )
+
+
 def _parse_activity(
     body: str,
     currency: str,
@@ -579,6 +673,11 @@ def _parse_activity(
     opening = closing = None
     cash_lines: list[str] = []
     cash_complete = False
+    # A "DEC. 31 RTC <name>" head line folds its continuation lines (fund
+    # name wrap, "<YYYY> RETURN OF CAPITAL", "ADJUSTMENT TO BOOK COST", the
+    # amount) into one pending return-of-capital row until the amount line
+    # completes it.
+    pending_roc: dict | None = None
     for ln in body.splitlines():
         s = ln.strip()
         if not s:
@@ -623,10 +722,122 @@ def _parse_activity(
         m = RE_ACT_DATE.match(s)
         if not m:
             # continuation line
+            if pending_roc is not None:
+                note_year = re.match(r"^(\d{4})\s+(?:RETURN OF CAPITAL|NOTIONAL DISTRIBUTION)\b", s)
+                if note_year:
+                    pending_roc["year_note"] = int(note_year.group(1))
+                    if "NOTIONAL DISTRIBUTION" in s.upper():
+                        pending_roc["notional_note"] = True
+                elif "NOTIONAL DISTRIBUTION" in s.upper():
+                    pending_roc["notional_note"] = True
+                elif "ADJUSTMENT TO BOOK COST" in s.upper():
+                    pending_roc["book_cost"] = True
+                elif pending_roc["amount"] is None:
+                    amount = cash_effect
+                    if (
+                        not amount
+                        and re.fullmatch(r"\$?-?[\d,]+(?:\.\d+)?-?", s)
+                    ):
+                        # Geometry marks the prior-year adjustment amounts as
+                        # outside the cash columns (zero effect); the printed
+                        # value is still the row's book-cost amount.
+                        amount = parse_money(s)
+                    if amount is not None:
+                        pending_roc["amount"] = amount
+                    else:
+                        pending_roc["name"] = (
+                            (pending_roc["name"] + " " + s).strip()
+                        )
+                pending_roc["lines"].append(s)
+                pending_roc["folded"].append(ln)
+                if pending_roc["amount"] is not None:
+                    if (pending_roc.get("kind") != "adjustment"
+                            or (pending_roc["book_cost"] and pending_roc["notional_note"])):
+                        stmt.transactions.append(_finish_roc(pending_roc, currency))
+                    else:
+                        stmt.quarantine.append(ParsedQuarantine(
+                            raw_line="\n".join([pending_roc["head"], *pending_roc["folded"]]),
+                            reason="notional book-cost adjustment is incomplete",
+                        ))
+                    pending_roc = None
+                continue
             if stmt.transactions:
                 last = stmt.transactions[-1]
                 last.description = (last.description or "") + " | " + s
                 last.raw_line = "\n".join(part for part in (last.raw_line, ln) if part)
+                if (
+                    s.upper() == "MUTUAL FUND TRAILER FEE REBATE"
+                    and last.txn_type == "journal"
+                    and last.quantity is None
+                    and last.net_amount is not None and last.net_amount != 0
+                ):
+                    # RBC labels these cash credits EXCHANGE, but the
+                    # explicit rebate note supplies their cash-only meaning.
+                    last.txn_type = "adjustment"
+                    last.position_delta = 0.0
+                if (
+                    last.txn_type in {"transfer_in", "transfer_out", "buy", "sell"}
+                    and last.instrument is not None
+                    and last.instrument.resolution_method == "unresolved_printed_identity"
+                    and "ETFUNITUSD" in last.description.upper()
+                ):
+                    from .name_resolver import resolve_ticker
+
+                    known = resolve_ticker(last.description or "", currency)
+                    if known is not None:
+                        symbol, asset_type = known
+                        last.instrument = ParsedInstrument(
+                            asset_type=asset_type, symbol=symbol,
+                            currency=currency, name=last.description[:120],
+                        )
+                split_note = re.fullmatch(
+                    r"STK\s*SPLIT\s*ON\s+(\d[\d,]*)\s*SHS", s,
+                    re.IGNORECASE,
+                )
+                if split_note and last.txn_type == "distribution":
+                    head = RE_ACT_DATE.match(last.raw_line.splitlines()[0])
+                    split_head = (
+                        re.fullmatch(
+                            r"DISTRIB\.?\s+([A-Z][A-Z0-9 ]+?)\s+(\d[\d,]*)",
+                            f"{head.group(3)} {head.group(4)}",
+                            re.IGNORECASE,
+                        ) if head else None
+                    )
+                    if split_head:
+                        printed_name, delta_text = split_head.groups()
+                        prior_shares = parse_money(split_note.group(1))
+                        delta = parse_money(delta_text)
+                        matching = [
+                            position for position in stmt.positions
+                            if position.currency == currency
+                            and _norm_words(position.instrument.name) == _norm_words(printed_name)
+                            and prior_shares is not None and delta is not None
+                            and position.quantity is not None
+                            and abs(position.quantity - prior_shares - delta) < 1e-6
+                        ]
+                        if len(matching) == 1:
+                            # Printed distribution units and split base agree
+                            # with this statement's closing holding. A split
+                            # moves shares without changing cash.
+                            last.txn_type = "journal"
+                            last.instrument = matching[0].instrument
+                            last.quantity = delta
+                            last.net_amount = 0.0
+                            last.cash_delta = 0.0
+                if (
+                    last.txn_type in {"dividend", "distribution"}
+                    and last.instrument is not None
+                    and last.instrument.resolution_method == "unresolved_printed_identity"
+                ):
+                    from .name_resolver import resolve_ticker
+
+                    known = resolve_ticker(last.description or "", currency)
+                    if known is not None:
+                        symbol, asset_type = known
+                        last.instrument = ParsedInstrument(
+                            asset_type=asset_type, symbol=symbol,
+                            currency=currency, name=last.description[:120],
+                        )
                 fund_code = re.search(r"\((\d{3,4})\)", s)
                 if fund_code and last.txn_type in {"dividend", "distribution"}:
                     suffix = fund_code.group(1)
@@ -696,6 +907,18 @@ def _parse_activity(
                         ).upper():
                             last.instrument.asset_type = "mutual_fund"
             continue
+
+        # A new dated row starts: flush an unterminated return-of-capital
+        # row with whatever its printed lines carried.
+        if pending_roc is not None:
+            if pending_roc.get("kind") != "adjustment":
+                stmt.transactions.append(_finish_roc(pending_roc, currency))
+            else:
+                stmt.quarantine.append(ParsedQuarantine(
+                    raw_line="\n".join([pending_roc["head"], *pending_roc["folded"]]),
+                    reason="notional book-cost adjustment is incomplete",
+                ))
+            pending_roc = None
         mon, dd, verb_part, rest = m.groups()
         mn = _MONTH_ABBR.get(mon.upper())
         if not mn:
@@ -717,17 +940,39 @@ def _parse_activity(
                     txn_type = _classify_activity(candidate, full)
                     if txn_type:
                         break
+        if txn_type == "return_of_capital" or (
+            txn_type is None and verb_part.upper() == "ADJUST" and rest.strip()
+        ):
+            # Both the abbreviated ("RTC") and spelled-out verbs fold their
+            # continuation lines into one pending row; the amount line
+            # completes it (see the continuation branch above).
+            pending_roc = {
+                "head": ln,
+                "date_parts": (year, mn, int(dd)),
+                "name": rest.strip(),
+                "lines": [s],
+                "folded": [],
+                "year_note": None,
+                "book_cost": False,
+                "amount": None,
+                "kind": txn_type or "adjustment",
+                "notional_note": False,
+            }
+            continue
         if txn_type is None:
             # Legacy DRIP rows: the reinvestment prints as its own dated row
-            # ("SEPT16 DIVREIN FIRSTMAJESTICSILVERCORP 1 16.12" over
+            # ("SEPT16 DIVREIN FIRSTMAJESTICSILVERCORP 1 16.12" or
+            # "JUNE 01 DIV REIN ENBRIDGE INC 37 1,801.86" over
             # "REINV@U$12.8182"). Both printed facts are load-bearing — the
             # unit count moves the position and the debit moves the cash —
             # so the row records as a journal leg on the security its
             # squeezed name prints, the one type that carries both (the
             # staged resolver ties the synthetic name to the same-statement
             # holding, exactly as for the adjacent DIVIDEND rows).
-            if re.fullmatch(r"DIVREIN", verb_part.strip(), re.IGNORECASE):
-                drip_nums = re.findall(r"-?[\d,]+(?:\.\d+)?-?", rest)
+            drip_match = re.match(r"DIV\s*REIN\s+(.+)$", full, re.IGNORECASE)
+            if drip_match:
+                drip_rest = drip_match.group(1)
+                drip_nums = re.findall(r"-?[\d,]+(?:\.\d+)?-?", drip_rest)
                 drip_qty = parse_money(drip_nums[0]) if drip_nums else None
                 if cash_effect is not None:
                     drip_amount: float | None = cash_effect
@@ -739,14 +984,38 @@ def _parse_activity(
                 else:
                     drip_amount = None
                 drip_name = re.split(
-                    r"\s+-?[\d,]+(?:\.\d+)?-?", rest, maxsplit=1,
+                    r"\s+-?[\d,]+(?:\.\d+)?-?", drip_rest, maxsplit=1,
                 )[0].strip()
                 instrument = None
                 if drip_name:
                     from .name_resolver import resolve_ticker, synthetic_symbol
 
-                    known = resolve_ticker(drip_name, currency)
-                    if known is not None:
+                    # The same statement can print the full activity name
+                    # beside a symbol in Asset Review even when its catalog
+                    # name abbreviates that name (BMO MID CORPORATE BOND /
+                    # ZCM). Require the complete printed name and symbol on
+                    # one holding line in this currency; a company-name
+                    # resemblance or a residual is not enough evidence.
+                    holdings = [
+                        position.instrument for position in stmt.positions
+                        if position.currency == currency
+                        and position.raw_line
+                        and re.match(
+                            rf"^{re.escape(drip_name)}\s+"
+                            rf"{re.escape(position.instrument.symbol)}\s+\d",
+                            position.raw_line.splitlines()[0].strip(),
+                            re.IGNORECASE,
+                        )
+                    ]
+                    if len(holdings) == 1:
+                        held = holdings[0]
+                        instrument = ParsedInstrument(
+                            asset_type=held.asset_type, symbol=held.symbol,
+                            currency=currency, name=drip_name[:120],
+                            resolution_method="same_statement_holding",
+                            resolution_confidence=1.0,
+                        )
+                    elif known := resolve_ticker(drip_name, currency):
                         tkr, atype = known
                         instrument = ParsedInstrument(
                             asset_type=atype, symbol=tkr,
@@ -807,8 +1076,9 @@ def _parse_activity(
         nums = re.findall(r"-?\$?[\d,]+(?:\.\d+)?-?", full)
         qty = price = amount = None
         security_transfer = (
-            txn_type in {"transfer_in", "transfer_out", "journal", "merger"}
-            and (cash_effect == 0.0 or (txn_type == "merger" and cash_effect is None))
+            txn_type in {"transfer_in", "transfer_out", "journal", "merger", "name_change"}
+            and (cash_effect == 0.0 or (txn_type in {"merger", "name_change"}
+                                        and cash_effect is None))
             and bool(nums)
         )
         # If the description contains an option token, treat as option txn.
@@ -854,6 +1124,33 @@ def _parse_activity(
                 description=full, raw_line=ln,
             ))
             continue
+        if (
+            txn_type in {"transfer_in", "transfer_out", "journal"}
+            and cash_effect in {None, 0.0} and opm
+        ):
+            # Both legs print the complete BCE contract and signed units;
+            # the currency sections and direction notes identify the side.
+            # Keep native-currency option instruments distinct.
+            cp, root, ddstr, strike_s, qty_s = opm.groups()
+            expiry = parse_option_expiry(ddstr)
+            option_qty = parse_money(qty_s)
+            if expiry is not None and option_qty is not None and option_qty != 0:
+                if txn_type != "journal":
+                    txn_type = "transfer_out" if option_qty < 0 else "transfer_in"
+                stmt.transactions.append(ParsedTxn(
+                    trade_date=trade_date, settle_date=None, txn_type=txn_type,
+                    instrument=ParsedInstrument(
+                        asset_type="option", symbol=root, currency=currency,
+                        option_root=root, option_expiry=expiry,
+                        option_strike=float(strike_s), option_type=cp,
+                        option_multiplier=100,
+                    ),
+                    quantity=option_qty, price=None, gross_amount=None,
+                    commission=None, other_fees=None, net_amount=0.0,
+                    currency=currency, description=full, raw_line=ln,
+                    cash_delta=0.0,
+                ))
+                continue
         if txn_type in {"buy", "sell"}:
             if len(nums) >= 3:
                 qty = parse_money(nums[-3])
@@ -917,40 +1214,140 @@ def _parse_activity(
         instrument = None
         if txn_type in {"buy", "sell", "dividend", "distribution",
                         "return_of_capital"} or security_transfer:
-            desc_only = re.split(
-                r"\s+\(?-?\$?[\d,]+(?:\.\d+)?", full, maxsplit=1,
-            )[0].strip()
+            name_change_head = (
+                re.fullmatch(r"NAME CHG\s+(.+?)\s+-?\d[\d,]*-?", full,
+                             flags=re.IGNORECASE)
+                if txn_type == "name_change" else None
+            )
+            financial_tail = RE_SECURITY_FINANCIAL_TAIL.search(full)
+            if name_change_head:
+                # Product names can contain digits ("0-3 MONTH"); the final
+                # signed unit column is the only quantity in this row shape.
+                desc_only = name_change_head.group(1).strip()
+            elif financial_tail:
+                desc_only = full[:financial_tail.start()].strip()
+            else:
+                desc_only = re.split(
+                    r"\s+\(?-?\$?[\d,]+(?:\.\d+)?", full, maxsplit=1,
+                )[0].strip()
             if desc_only:
                 # Strip leading verbs (BOUGHT/SOLD/DIVIDEND/...) so the first
-                # token isn't mistaken for a ticker. Then try a known-name map
-                # before falling back to a synthetic symbol.
+                # token isn't mistaken for a ticker. Account-transfer rows
+                # also lead with a TRFIN reference number; it is not part of
+                # the security name.
+                if security_transfer:
+                    desc_only = re.sub(r"^TRFIN\d*\b\s*", "", desc_only)
                 from .name_resolver import resolve_ticker, synthetic_symbol
 
                 cleaned = strip_leading_verbs(desc_only)
-                known = resolve_ticker(cleaned, currency)
-                if known is not None:
-                    tkr, atype = known
+                if txn_type == "name_change":
+                    cleaned = re.sub(r"^NAME CHG\s+", "", cleaned, flags=re.IGNORECASE)
+                instrument = None
+                held = (
+                    _transfer_holding_identity(stmt, cleaned, currency)
+                    if security_transfer else None
+                )
+                if held is not None:
+                    # The statement's own Asset Review pairs the transferred
+                    # shares with their holding (same printed name, matching
+                    # BOOK VALUE) — a stronger witness than any name-to-
+                    # ticker guess, which can pick the wrong cross-listing.
                     instrument = ParsedInstrument(
-                        asset_type=atype, symbol=tkr,
-                        currency=currency, name=cleaned[:120],
+                        asset_type=held.asset_type, symbol=held.symbol,
+                        currency=held.currency, exchange=held.exchange,
+                        name=held.name,
+                        resolution_method="same_statement_transfer",
+                        resolution_confidence=1.0,
                     )
                 else:
-                    sym = synthetic_symbol(cleaned) if cleaned else "UNKNOWN"
-                    instrument = ParsedInstrument(
-                        asset_type="equity", symbol=sym,
-                        currency=currency, name=cleaned[:120],
-                        resolution_method="unresolved_printed_identity",
-                        resolution_confidence=0.0,
-                    )
+                    from .name_resolver import resolve_ticker, synthetic_symbol
 
-        stmt.transactions.append(ParsedTxn(
+                    known = resolve_ticker(cleaned, currency)
+                    if known is not None:
+                        tkr, atype = known
+                        instrument = ParsedInstrument(
+                            asset_type=atype, symbol=tkr,
+                            currency=currency, name=cleaned[:120],
+                        )
+                    else:
+                        sym = synthetic_symbol(cleaned) if cleaned else "UNKNOWN"
+                        instrument = ParsedInstrument(
+                            asset_type="equity", symbol=sym,
+                            currency=currency, name=cleaned[:120],
+                            resolution_method="unresolved_printed_identity",
+                            resolution_confidence=0.0,
+                        )
+
+        if (txn_type in {"buy", "sell"} and instrument is not None
+                and instrument.resolution_method == "unresolved_printed_identity"
+                and instrument.name):
+            # Require the complete printed activity name directly beside a
+            # unique holding symbol in the same currency, as for DIV REIN.
+            matches = [p.instrument for p in stmt.positions
+                       if p.currency == currency and p.raw_line and re.match(
+                           rf"^{re.escape(instrument.name)}\s+"
+                           rf"{re.escape(p.instrument.symbol)}\s+\d",
+                           p.raw_line.splitlines()[0].strip(), re.IGNORECASE)]
+            if len(matches) == 1:
+                instrument = replace(matches[0], resolution_method="same_statement_holding",
+                                     resolution_confidence=1.0)
+        parsed = ParsedTxn(
             trade_date=trade_date, settle_date=None, txn_type=txn_type,
             instrument=instrument, quantity=qty, price=price,
             gross_amount=None, commission=None, other_fees=None,
             net_amount=amount, currency=currency,
             description=full, raw_line=ln,
             cash_delta=0.0 if security_transfer else None,
-        ))
+        )
+        stmt.transactions.append(parsed)
+
+    if pending_roc is not None:
+        if pending_roc.get("kind") != "adjustment":
+            stmt.transactions.append(_finish_roc(pending_roc, currency))
+        else:
+            stmt.quarantine.append(ParsedQuarantine(
+                raw_line="\n".join([pending_roc["head"], *pending_roc["folded"]]),
+                reason="notional book-cost adjustment is incomplete",
+            ))
+        pending_roc = None
+
+    if cash_complete:
+        for transaction in stmt.transactions:
+            if (
+                transaction.currency == currency
+                and transaction.txn_type == "journal"
+                and "DIVREIN" in transaction.raw_line.upper()
+                and ("CORRECTDRIPPRICE" in transaction.raw_line.upper()
+                     or "INCORRECTDRIPPRICE" in transaction.raw_line.upper())
+                and transaction.trade_date < stmt.period_start
+                and transaction.quantity is not None
+                and transaction.net_amount is not None
+            ):
+                # RBC prints the signed correction pair in September's cash
+                # activity even though both rows retain the August pay date.
+                transaction.cash_effective_precision = "statement_period"
+            reversal_as_of = re.search(
+                r"\bAS\s+OF\s+(\d{1,2})/(\d{1,2})/(\d{2})\b",
+                transaction.raw_line,
+                re.IGNORECASE,
+            )
+            if (
+                transaction.txn_type == "tax_withholding"
+                and "REV QI TAX" in transaction.raw_line.upper()
+                and reversal_as_of is not None
+            ):
+                # The continuation explicitly prints the effective source date.
+                # Use it instead of the activity row's statement-year inference.
+                month, day, short_year = map(int, reversal_as_of.groups())
+                transaction.trade_date = date(2000 + short_year, month, day).isoformat()
+            if (
+                transaction.currency == currency
+                and transaction.txn_type == "tax_withholding"
+                and "REV QI TAX" in transaction.raw_line.upper()
+                and transaction.net_amount is not None
+                and transaction.trade_date < stmt.period_start
+            ):
+                transaction.cash_effective_precision = "statement_period"
 
     if closing is not None:
         stmt.cash_balances.append(ParsedCashBalance(
@@ -969,7 +1366,7 @@ def _parse_activity(
 # ----------------------------------------------------------------- Parser
 class RBCParser:
     NAME = "rbc"
-    VERSION = "2.8.3"
+    VERSION = "2.8.22"
 
     def can_handle(self, folder_name: str, first_page_text: str) -> bool:
         if folder_name == "RBC Invest Direct":
@@ -1081,6 +1478,25 @@ class RBCParser:
                 # still owns the positions scope.
                 if _parse_asset_review(block.text[ar.end():], block.currency, stmt):
                     position_scopes[block.currency] = "complete"
+                # No-activity months still print an opening/closing cash
+                # table on the currency cover. Preserve that checkpoint;
+                # otherwise the following month falsely appears to have a
+                # missing cash period. Only an unchanged balance proves the
+                # no-activity cash scope without a transaction section.
+                cash_table = re.search(
+                    r"Cash\s+Balance\s*\nACCOUNT OPENING BALANCE CLOSING BALANCE\s*\n"
+                    r"TYPE[^\n]*\n((?:Margin|Cash|RRSP|TFSA|RRIF|RESP|LIRA)[^\n]*?)\s+"
+                    r"(\$?\(?-?[\d,]+\.\d{2}\)?-?)\s+(\$?\(?-?[\d,]+\.\d{2}\)?-?)",
+                    block.text,
+                )
+                if cash_table:
+                    opening = parse_money(cash_table.group(2))
+                    closing = parse_money(cash_table.group(3))
+                    stmt.cash_balances.append(ParsedCashBalance(
+                        currency=block.currency, opening_balance=opening,
+                        closing_balance=closing, raw_line=cash_table.group(0),
+                    ))
+                    cash_scopes[block.currency] = "complete" if opening == closing else "partial"
 
         for key, stmt in statements.items():
             position_scopes, cash_scopes = scope_state[key]

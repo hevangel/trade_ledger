@@ -12,7 +12,22 @@ Before building movement links or equations, reconciliation derives a catalog
 from canonical equity/ETF position checkpoints. Each observation retains its
 account, native currency, canonical instrument, printed name/raw row, date, and
 source evidence. The pass considers only buy/sell rows whose parser outcome is
-`unresolved_printed_identity`:
+`unresolved_printed_identity`. The same conservative pass also covers DRIP,
+dividend, distribution, withholding, return-of-capital, and named security
+transfer identities.
+RBC journal rows explicitly labelled `DIVREIN` / `DIV REIN` also qualify;
+other journal rows do not. Dividend/reinvestment labels and their two numeric
+cells are excluded from the identity comparison, preserving the stored text,
+quantity and cash debit. This lets a sold-out position's income resolve from
+its earlier printed holding rather than requiring a month-end holding.
+Financial
+tails are removed separately from each physical/description line so a wrapped
+fund product name survives; execution instructions (including CIBC's appended
+`ASSIGNMENT OF OPTION` stock-sale note) and reference-only notes
+are excluded. CIBC transfer-lane (`TFR TO/FR TYPE`) and reinvest-price notes
+are also omitted from the comparison name; its printed `GROWT` truncation
+normalizes to `GROWTH`. The original descriptions retain every note. Ambiguous
+family names still remain unresolved:
 
 1. normalize broker abbreviations and remove activity verbs, legal suffixes,
    execution references, and the numeric trade tail;
@@ -37,6 +52,66 @@ required. `instrument_aliases` remains reserved for reviewed user mappings
 rather than inferred corpus observations.
 
 ## Persisted checkpoint equations
+
+Holdings pricing requires an explicit provider mapping when two instruments
+share a broker ticker, native currency and asset type. An unmapped generation
+does not fall back to the shared ticker and borrow another company's quote.
+Unique-ticker fallback and separately keyed option contracts are unchanged.
+
+HSBC fill groups are identified from adjacent compatible trade rows followed
+by a unique printed order reference. Cash replay counts the terminal printed
+aggregate once and treats preceding blank cells as covered only while every
+source fill remains present and compatible. The cash equation records those
+constituents with zero contribution for evidence attribution, without changing
+their NULL reported amounts. Holdings uses the same membership validation.
+Unreferenced, conflicting or incomplete groups retain missing-cash warnings.
+
+The reviewed QQQ March 15, 2024 PUT relationships apply OCC
+[53848](https://infomemo.theocc.com/infomemos?number=53848) on December 27,
+2023: strikes 225 and 250 become 224.78 and 249.78, with contract count
+unchanged. These are dated contract transitions, not timeless symbol aliases.
+Reviewed relationships are selected within their native-currency scope; a USD
+contract relationship must not add checks to an unrelated CAD section.
+
+The reviewed SOXS option relationship in `data/ticker_changes.json` applies
+only to the USD January 15, 2027 strike-34 CALL. OCC
+[58364](https://infomemo.theocc.com/infomemos?number=58364) establishes the
+March 5, 2026 SOXS-to-SOXS1 contract adjustment. Contract count and strike
+remain unchanged, so the position ratio is one; the five-share deliverable
+must not be used as a contract-count ratio. TD's printed `5SOXS` root already
+normalizes to SOXS1 for this exact contract. Other contract generations retain
+their separate identities.
+Holdings-at-date merges source-free reviewed changes into dated replay before
+ordinary transactions on the effective date. These are internal derived
+events, never fabricated transaction records. A later complete snapshot already
+includes the change and prevents the event from being applied twice.
+
+### Reviewed option splits with printed incremental adjustments
+
+`option_splits.py` records reviewed OCC notices for NVDA (June 10, 2024,
+[54623](https://infomemo.theocc.com/infomemos?number=54623)), AVGO (July 15,
+2024, [54716](https://infomemo.theocc.com/infomemos?number=54716)), and MSTR
+(August 8, 2024, [54883](https://infomemo.theocc.com/infomemos?number=54883)),
+and SMCI (October 1, 2024,
+[55298](https://infomemo.theocc.com/infomemos?number=55298)).
+These ordinary option contracts multiply contract count by ten and divide
+strike by ten; the premium multiplier stays 100.
+
+TD prints the new contract and only the incremental nine contracts per old
+contract as a zero-cash `Adjustment` or `Stock Split`. Preserve the native
+CAD/USD account currency; old and new contracts must share that currency.
+Reconciliation and holdings-at-date use
+the same dated candidate lookup. It requires the ordinary root, expiry,
+put/call, native currency, multiplier and strike relationship, a unique
+canonical adjustment row, and a prior balance that supports the exact signed
+printed increase. An accepted event removes the old balance and credits the
+full new balance at the transaction date, before subsequent trades or expiry.
+Reconciliation components on both contracts point to that printed transaction;
+the public relationship evidence is the reviewed OCC notice. Existing new
+contract balances are additive. No printed quantity, instrument, amount or
+source row is rewritten, and no balancing transaction is inserted. An
+unsupported or inconsistent adjustment retains ordinary replay and remains
+reviewable. Duplicate adjustment rows are not accepted as a split relationship.
 
 Each generated result belongs to a current `snapshot_set`, its statement, and
 the statement's ingestion run. Position and cash components point to the exact
@@ -108,8 +183,16 @@ settle inside the printing statement's checkpoint interval even though the
 printed date precedes the prior checkpoint. Interval replay and position
 movement attribution therefore include a pre-period `reinvest_dividend` row in
 the interval of the statement that recorded it, and exclude such rows from
-earlier intervals that merely contain the printed date. Cash-carrying echoes
-stay quarantined and never reach replay.
+earlier intervals that merely contain the printed date. Out-of-period cash rows
+stay quarantined and never reach replay. They can include unique later-posted
+events; quarantine does not establish that they duplicate prior activity.
+
+RBC can likewise print a prior-month DRIP price correction pair in a later
+statement's complete cash section. When the parser marks both signed journal
+legs with `statement_period` cash precision, position replay and movement
+attribution assign them to the printing statement's interval, while keeping
+their printed dates. A missing intervening statement still makes the checkpoint
+interval incomplete.
 
 For an empty scope, one scope-level result is stored. It records the same
 missing-prior or incomplete condition, or `not_applicable` when both complete
@@ -125,9 +208,10 @@ expected_close_cash = reported_opening_cash + SUM(cash_delta)
 cash_residual       = reported_closing_cash - expected_close_cash
 ```
 
-Cash movements are selected by account, currency, and the statement's calendar
-period using `cash_effective_date` (falling back to `trade_date` for legacy
-rows), not merely by the statement that contains the trade. This preserves the
+Exact cash movements are selected by account, currency, and the statement's
+calendar period using `cash_effective_date` (falling back to `trade_date` for
+legacy rows). A unique `statement_period` row is selected only for its owning
+statement; duplicate candidates make the equation incomplete. This preserves the
 broker-specific settlement contract: a trade shown in one statement can be a
 cash component of the next statement if it settles there. A missing cash effect
 or printed opening makes the direct result `incomplete_input`.
@@ -276,8 +360,37 @@ quantity separately. A generic split, name change, spinoff, or merger with no
 explicit normalized effect remains absent rather than receiving the legacy
 zero. The reconciliation engine treats a missing or underdetermined
 position-affecting effect as incomplete.
+The CIBC December 2023 merger prints both a signed share quantity and a
+directional `SHRS RECEIVED THRU MERGER` / `SHRS SURRENDERED - MERGER` note on
+each leg. The parser stores those signed quantities as explicit deltas. Name
+matching may resolve a merger surrender against a unique same-account prior
+holding after removing that event note from the comparison name; other
+mergers remain subject to the usual identity and delta evidence requirements.
+
+The RBC May 2024 `NAME CHG` pairs are same-listing fund-name changes: April
+holdings and May/June sales or holdings print CASH and UBIL.U across the old
+and new names. Equal, opposite, same-day name-change legs retain their dated
+descriptions and reconcile as paired in-kind movements of those listings. No
+old/new ticker alias or cross-currency instrument identity is inferred.
+
+RBC holdings often print a short issuer on the main line and the specific ETF
+name in `security_description`. That wrapped name is an additional dated
+holding observation for conservative same-account trade matching. RBC transfer
+account numbers, market-value annotations, and average-price boilerplate are
+excluded from the comparison name. The original transaction description and
+PDF evidence remain intact. In June 2024, this matches EWW buys and paired
+EWS account transfers to their printed holdings without using a shared issuer
+name as an instrument alias.
 
 ## Canonical holdings service
+
+Investor API totals distinguish complete valuation from known-value subtotal.
+An unavailable price, expired Performance checkpoint, incomplete scope, or
+reconciliation blocker cannot silently contribute zero to a complete total.
+Coverage and reasons accompany the subtotal; native currencies remain separate.
+An absent filtered holding row is unavailable unless zero is explicitly valued.
+See [API-UI.md](API-UI.md) for the response contract. This changes presentation
+and read models only; it never creates a checkpoint or balancing ledger row.
 
 `ledger.holdings.holdings_at()` is the read-only source of truth for Monthly,
 Performance, and all Visualisation holdings/symbol selection. It returns one
@@ -336,11 +449,21 @@ prices. Performance's bounded forward fill uses the oldest contributor date
 internally for conservative freshness, without turning it into a singular
 aggregate checkpoint field.
 
-Cash is reconstructed independently from a complete cash scope plus later
+Cash is reconstructed independently from a complete cash scope plus later exact
 non-corporate-action `cash_delta` values by `cash_effective_date` (falling back
-to `trade_date` for legacy rows). It falls back to `initial_cash` before the
-first complete cash checkpoint. Native totals remain primary; Monthly can add
+to `trade_date` for legacy rows). Statement-period rows are never added to a
+closing checkpoint because that reported balance already includes them. Before
+the owning period they have no effect; within it they mark daily cash timing
+incomplete until its closing checkpoint. They are excluded from inferred
+initial cash. The service falls back to `initial_cash` before the first complete
+cash checkpoint. Native totals remain primary; Monthly can add
 dated DuckDB FX totals for presentation.
+
+Initial-cash inference is suppressed when the earliest checkpoint's owning or
+earlier period contains statement-period cash: its closing balance includes the
+row, but the evidence cannot support moving that amount before the history
+window. A statement-period row owned by a later period does not block a valid
+earlier initial. Manually curated initial cash is preserved in either case.
 
 Every holding includes `checkpoint_date`, checkpoint statement/scope IDs,
 `is_reported`/`is_reconstructed`, `holding_state`, reconciliation status/reason,

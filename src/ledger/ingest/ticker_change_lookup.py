@@ -8,6 +8,7 @@ curated ``reviewed`` state that the position rollforward consumes.
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 
@@ -104,7 +105,9 @@ def apply_reviewed_ticker_changes(
                     f"{role} must be a short uppercase symbol without "
                     f"underscores, got {entry.get(role)!r}"
                 )
-        if from_symbol == to_symbol:
+        if from_symbol == to_symbol and not (
+            entry.get("asset_type") == "option" and "to_option_strike" in entry
+        ):
             raise ValueError("from_symbol and to_symbol must differ")
         asset_type = str(entry.get("asset_type") or "").strip().lower()
         if not asset_type:
@@ -131,6 +134,7 @@ def apply_reviewed_ticker_changes(
             )
 
         option: dict[str, object] | None = None
+        to_option: dict[str, object] | None = None
         if asset_type == "option":
             expiry = str(entry.get("option_expiry") or "").strip()
             strike = entry.get("option_strike")
@@ -150,6 +154,13 @@ def apply_reviewed_ticker_changes(
                 "option_strike": float(strike),
                 "option_type": kind,
             }
+            new_strike = entry.get("to_option_strike", strike)
+            if (isinstance(new_strike, bool) or not isinstance(new_strike, (int, float))
+                    or not math.isfinite(new_strike) or new_strike <= 0):
+                raise ValueError("to_option_strike must be a finite positive number")
+            if from_symbol == to_symbol and new_strike == strike:
+                raise ValueError("reviewed option relationship requires distinct contracts")
+            to_option = dict(option, option_strike=float(new_strike))
 
         from_id = _resolve_instrument(
             conn, symbol=from_symbol, asset_type=asset_type, currency=currency,
@@ -157,7 +168,7 @@ def apply_reviewed_ticker_changes(
         )
         to_id = _resolve_instrument(
             conn, symbol=to_symbol, asset_type=asset_type, currency=currency,
-            role="to_symbol", option=option,
+            role="to_symbol", option=to_option,
         )
         notes_parts = [entry["notes"]] if entry.get("notes") else []
         evidence = entry.get("evidence") or []

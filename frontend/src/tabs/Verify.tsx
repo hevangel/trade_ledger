@@ -17,6 +17,7 @@ import {
 import { useI18n } from "../i18n";
 import { usePortfolio } from "../portfolio";
 import { groupMonthsByYear, monthLabel } from "../verifyFilters";
+import VerifySummary from "../VerifySummary";
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = PdfWorker;
 
@@ -91,7 +92,7 @@ export default function Verify() {
 
   useEffect(() => {
     const requested = requestedSelection(searchParams);
-    if (requested.statementId !== null && requested.key) {
+    if (requested.statementId !== null) {
       setDateFilter("");
       setBankFilter("");
       setAcctFilter("");
@@ -317,7 +318,17 @@ export default function Verify() {
 
   return (
     <>
-      <div className="filters verify-toolbar">
+      <VerifySummary onReview={(id) => {
+        setDateFilter("");
+        setBankFilter("");
+        setAcctFilter("");
+        setQualityFilters([]);
+        setSelectedId(id);
+        resetSelection();
+        document.getElementById("verify-statement-workspace")?.focus();
+        document.getElementById("verify-statement-workspace")?.scrollIntoView({ block: "start" });
+      }} />
+      <div id="verify-statement-workspace" tabIndex={-1} className="filters verify-toolbar">
         <div className="verify-toolbar-row">
           <label>{t("f.institution")}:&nbsp;
             <select value={bankFilter} onChange={(e) => changeInstitution(e.target.value)}>

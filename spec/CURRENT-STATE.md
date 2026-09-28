@@ -1,5 +1,310 @@
 # Current state
 
+## Live RBC exact fund-name checkpoint — 2026-09-27
+
+RBC 2.8.22 resolves an unresolved purchase/sale only when its complete activity
+name appears directly beside one unique holding symbol in the same currency.
+The August and November 2023 account 8036 purchases now resolve to the printed
+ZCM holding. Both duplicate PDFs for each month were replayed after a shadow
+audit and local backup. All transaction financial/source fields and all
+holding fields are unchanged; all four extracted statements have no quality
+flags. Database integrity and foreign keys pass.
+
+These were noncanonical unresolved warnings: the canonical queue remains 153
+statements, eight unresolved identities, four quarantines, eight residuals and
+571 incomplete checks. No noncanonical statement has remaining quality flags.
+Validation: 411 tests, Ruff and the frontend build pass. This supersedes the
+previous checkpoint.
+
+## Live RBC assignment replay — 2026-09-27
+
+Replaying April 2022 source 184 with the existing RBC 2.8.21 parser recovers
+the printed three-contract NTR call assignment. Its blank cash cell is NULL,
+replacing the older extraction's unprinted zero. Every other transaction
+financial/source field and all holdings are unchanged. PDF page 3 was visually
+checked; a shadow audit and local backup preceded activation. All 15 source
+reconciliation checks now pass, and database integrity/foreign keys pass.
+No parser code change was needed; the current code already passed the 408-test
+suite and build gates at the preceding checkpoint.
+
+The canonical queue is now 153 statements, eight unresolved identities,
+four quarantines, eight residuals and 571 incomplete checks. This clears one
+statement and nine incomplete checks. Documentation generation/check passes.
+This supersedes the preceding measurement.
+
+## Live January 2023 layout checkpoint — 2026-09-27
+
+TD 2.10.32 recognizes the unqualified COMMON SHARES heading and an explicitly
+closed 100%-cash portfolio. Source 287 now has complete CAD/USD snapshots;
+eight previously skipped USD holdings match the PDF quantities, prices,
+book costs and values. One PDF was replayed after shadow verification and a
+local backup. All transactions and pre-existing holdings are unchanged.
+Integrity and foreign keys pass. The January statements' remaining checks
+are missing prior checkpoints, not incomplete extraction.
+
+The canonical queue remains 154 statements, eight unresolved identities,
+four quarantines and eight residuals. Incomplete checks rise from 575 to 580
+as newly recovered positions expose their missing prior checkpoints. Validation:
+408 tests, Ruff, frontend build and documentation checks pass. This supersedes
+the previous checkpoint.
+
+## Live legacy fund-exchange checkpoint — 2026-09-27
+
+TD 2.10.31 captures the leading fractional quantities on two April 2016
+Stock Exchange rows. The TDB968C debit and TDB161C credit now reconcile with
+the printed holdings and reinvestments. One PDF was replayed after shadow
+verification and a local backup. All transaction dates, cash amounts,
+currencies, source rows and existing holding fields are unchanged; only the
+two previously absent unit quantities and their identities are recovered.
+Integrity and foreign keys pass.
+
+The canonical queue falls to 154 statements and 575 incomplete checks,
+clearing April 2016 CAD and 21 blocked position checks. Eight unresolved
+identities, four quarantines and eight residuals remain. Validation: 402 tests,
+Ruff, frontend build and documentation checks pass. This supersedes the
+previous checkpoint.
+
+## Live CIBC split checkpoint — 2026-09-27
+
+TD 2.10.30 captures the May 2022 printed CIBC additional-share credit.
+The live equation reconciles 1,200 opening shares plus 1,200 additional shares
+to 2,400 closing shares. One PDF was replayed after shadow verification and a
+local backup. Transaction dates, cash amounts, currencies, source rows and
+all existing holdings are unchanged. Database integrity and foreign keys pass.
+
+The canonical queue remains 155 statements, eight unresolved identities,
+four quarantines and eight residuals. Incomplete checks fall from 613 to 596;
+the affected statement still has unavailable valuation checks. Validation:
+400 tests, Ruff, frontend build and documentation checks pass. This supersedes
+the previous checkpoint.
+
+## Live Altaba predecessor checkpoint — 2026-09-26
+
+TD 2.10.29 recovers the two unpriced October/November 2019 predecessor
+holdings, retaining signed book cost/gain and NULL price/value. AABA remains
+separate from the escrow claim. Both months reconcile at 400 shares; December
+reconciles the predecessor's 400-share removal and the escrow's 400-unit
+receipt. Existing printed dates and statement-period exchange timing are
+unchanged. One PDF was replayed after shadow verification and a local backup.
+All existing transaction and holding financial/source fields are unchanged.
+Integrity and foreign keys pass.
+
+The live canonical queue is 155 statements, eight unresolved identities,
+four quarantines, eight residuals and 613 incomplete checks. All remaining
+quarantines are HSBC option quantity glyphs. This clears one additional
+statement and 33 incomplete checks. Validation: 395 tests, Ruff, frontend
+build and documentation checks pass. This supersedes earlier measurements.
+
+## Live Battery checkpoint — 2026-09-26
+
+TD 2.10.28 and resolver v14 recover 68 Battery Technologies common-share
+holdings and resolve the printed defunct-security removal. Its share equation
+reconciles 1,000 minus 1,000 to zero. N/D prices/values remain NULL; printed
+book costs and modern loss amounts are retained. Eighteen PDFs were replayed
+after a shadow audit and local backup. All existing transaction financial/source
+fields and holding financial/source fields are unchanged. Each addition matches
+a prior source quarantine. No provider mapping was assigned. Integrity and
+foreign keys pass.
+
+The canonical live queue falls from 170 to 156 statements. Unresolved identities
+fall from nine to eight, quarantines from 74 to six, and incomplete checks from
+1,559 to 646. The same eight residual equations remain. Two Altaba holdings and
+four HSBC option quantity glyphs remain quarantined. All four originally named
+statements have no quality flags. Validation: 391 tests, Ruff, frontend build
+and documentation checks pass. This supersedes earlier measurements below.
+
+## Live Nortel checkpoint — 2026-09-26
+
+TD 2.10.27 and resolver v13 recover 87 Nortel common-share holdings using
+the reviewed security identifier, retaining a blank broker ticker and NULL
+N/D prices and values. All 24 affected PDFs were replayed after shadow
+verification and a local backup. Existing transaction financial/source fields
+and holding financial/source fields are unchanged; each added holding matches
+a prior source quarantine. No provider symbol is assigned. SQLite integrity
+and foreign keys pass.
+
+The live queue remains 170 statements with nine unresolved identities and
+eight residuals. Quarantines fall from 161 to 74, and incomplete checks from
+1,753 to 1,559. The eight residual equations are unchanged. Remaining
+quarantines comprise 68 Battery holdings, two Altaba holdings and four unreadable HSBC option
+quantity rows. Validation: 382 tests, Ruff, frontend build and documentation
+checks pass. This supersedes the earlier same-day measurements below.
+
+## Live BMO distribution checkpoint — 2026-09-26
+
+TD 2.10.26 recovers two backdated distribution reclassification rows from
+the March 2022 current cash table, preserving their December dates and
+signed cash amounts with statement-period precision. The printed capital-gain
+quantity is retained without creating a share movement. One source PDF was
+replayed after a shadow comparison and local backup; all existing transaction
+financial/source fields are unchanged, and the only additions are the two
+previously quarantined rows. SQLite integrity and foreign keys pass.
+
+The live queue remains 170 statements, nine unresolved identities, eight
+residuals and 1,753 incomplete checks. Quarantines fall from 163 to 161;
+the affected statement still has an unavailable holding identity/value.
+Validation: 376 tests, Ruff, frontend build and documentation checks pass.
+This supersedes the earlier same-day measurements below.
+
+## Live Alcoa checkpoint — 2026-09-26
+
+The live API reports 170 queued canonical statements, nine unresolved
+identities, 163 quarantined rows, eight unexplained residuals and 1,753
+incomplete reconciliation checks. TD 2.10.25 and resolver v12 distinguish
+the original Alcoa Inc. from the new corporation's reused AA listing.
+The October 2016 reverse split and November separation now reconcile;
+both USD statements have cleared the review queue. A wrapped fund adjustment
+also recovered its printed units and zero cash.
+
+Forty-five source PDFs were replayed after shadow verification and a local
+backup. Transaction dates, currencies, source rows and all previously present
+cash amounts are preserved; the sole missing cash field recovered is an
+explicitly printed zero. The existing Yahoo AA mapping now belongs to the
+new corporation, retaining its verification metadata. Unmapped historical
+generations cannot borrow another company's quote. SQLite integrity and
+foreign keys pass. Validation: 370 tests, Ruff, frontend build and documentation
+checks pass. This supersedes the earlier same-day measurements below.
+
+## Live Arconic/CDV checkpoint — 2026-09-26
+
+The latest live API measurement is 172 queued canonical statements, 11
+unresolved identities, 163 quarantined rows and nine unexplained residuals.
+Schema 15 preserves the old ARNC listing as a dated generation, separate from
+Arconic Corporation's reused ticker. TD 2.10.23 separates the April 2020
+book-value allocation from the subsequent Howmet exchange: old ARNC, new ARNC
+and HWM now each reconcile. Resolver v11 additionally resolves the original
+COM DEV/CDV disposition while leaving its temporary entitlement unresolved.
+
+Thirteen source PDFs were reprocessed after shadow verification and a local
+backup. All transaction dates, printed amounts, currencies and raw source rows
+match the pre-repair ledger. SQLite integrity and foreign keys pass. The
+statement count is unchanged because other valuation/scope issues remain.
+Validation: 364 tests, Ruff, frontend build and documentation checks pass.
+This measurement supersedes the earlier same-day checkpoint below.
+
+## Earlier live queue checkpoint — 2026-09-26
+
+The live API reports 172 canonical statements in the review queue, with 13
+unresolved identities, 163 quarantined rows, 10 unexplained residuals and
+1,767 incomplete reconciliation checks. This supersedes the older candidate
+measurements below. The latest targeted TD replay used parser 2.10.22 and
+resolver v9 on 13 source PDFs after a shadow comparison and local ledger backup.
+
+Compared with the preceding live checkpoint, this batch recovered 40 Altaba
+escrow holdings and resolved 10 escrow transaction identities, reducing
+quarantines from 203 and unresolved identities from 23. Alphabet's July 2022
+split and the Viatris/Kyndryl share distributions now reconcile. All existing
+transaction dates, printed amounts, currencies and source rows were preserved;
+five corporate-action rows gained source-backed quantities/classifications.
+Incomplete checks fell from 2,262 to 1,767. The statement count remains 172:
+unavailable valuations remain flagged. Complete quantity checks additionally
+exposed an April 2020 Arconic residual involving ticker reuse, increasing the
+residual count from nine to ten; it remains unresolved.
+
+The four originally requested statements (TD April 2025 USD and March 2024 CAD;
+CIBC January 2025 and April 2024) have no current quality flags. Validation:
+359 tests pass, Ruff passes, frontend build passes, documentation is regenerated,
+and SQLite integrity/foreign-key checks pass on the reviewed candidate.
+
+## Queue cleanup implementation — 2026-09-14
+
+Schema v13 / parser contract v7 now model source-backed cash activity whose
+owning statement period is known but whose day within that period is not.
+`cash_effective_precision = 'statement_period'` preserves the printed date,
+keeps `cash_effective_date` null, and admits a unique row only to its owning
+statement's cash equation. Daily holdings stay uncertain during that period;
+the closing checkpoint already includes the row and is never incremented
+again. Initial-cash inference refuses to move such activity before the known
+history window. RBC `2.8.6` covers the reviewed printed `AS OF` tax reversal;
+TD `2.10.2` covers the reviewed prior-month-end dividend shape. Duplicate
+candidates remain incomplete. Shadow report v3 records semantic-hash projection
+v2, allowing compatibility checks to distinguish an old projection from source
+file drift.
+
+The last completed candidate measurement remains the 297-statement checkpoint
+below. A post-implementation rebuild and audit are in progress; no new queue
+count is claimed here and the live ledger has not been replaced.
+
+## Queue cleanup checkpoint — 2026-09-12
+
+The non-live `temp/queue-repairs/verified.sqlite` candidate was built twice from
+all 363 PDFs with matching semantic hashes and unchanged PDF manifests. Source-
+backed CIBC, RBC, TD and HSBC parser repairs reduced the canonical statement
+review queue from 458 to 297. Five 2026 statements remain flagged. Reduced counts
+do not prove that every remaining extraction or equation is correct.
+
+The candidate checker subsequently detected live-state drift: provider mappings
+increased from 148 at build time to 158. The candidate is stale relative to those
+new changes and must be rebuilt before cutover. Its own semantic hash, SQLite
+integrity, foreign keys and preserved build-time curated counts still pass.
+
+Remaining 2026 evidence includes adjusted option relationships, inconsistent
+printed option expiries, backdated cash activity without a posting-interval model,
+and unresolved names. The live ledger has not been replaced. The durable execution
+plan and delegated validation/audit procedures are under `task-extract-cleanup/`;
+private item-level diagnostics and generated step state remain under `temp/`.
+
+## Investor audit — 2026-09-09
+
+The live baseline remains `data/ledger.sqlite` (schema 11, through July 31,
+2026). Integrity and foreign-key checks pass. Canonical statement selection
+leaves 55 unresolved buy/sell identities (the earlier raw count included
+duplicate revisions) and 159 unexplained residuals: 107 position, 22 cash,
+and 30 cash-summary checks. The local inventory groups every finding by
+institution, parser layout, period, native currency, check type and reason;
+position units remain separated by instrument.
+
+`temp/investor-audit/repaired.sqlite` is a non-live schema-12 candidate rebuilt
+twice from all 363 immutable PDFs. Both semantic fingerprints match; PDF
+hashes, the source semantic fingerprint, portfolio preferences and account IDs
+are unchanged. The build preserves 21 accounts, 148 candidate/verified provider
+mappings, 16 reviewed resolution candidates, 12 reviewed lookups, and both
+symbol normalizations. No manual anchors or manual transaction overrides were
+present to transfer. The copied configuration matches the original.
+
+The candidate contains 579 statements, 5,016 transactions and 9,019 position
+snapshots; it reaches August 31 because the complete corpus contains three
+newer source PDFs. Four August logical statements are added. Two old TD January
+statement identities become February identities; the source header was visually
+checked and prints February 28, 2026. No source PDF was removed or altered.
+
+The candidate retains 55 unresolved canonical buy/sell identities and 118
+unexplained residuals (95 position, 23 cash). The TD `2.10.0` fix removes all
+30 erroneous legacy cash-summary comparisons: prior-period cash equivalents
+were being compared with current cash. The source PDF was visually checked,
+and all 40 cash scopes across the five affected PDFs now agree with printed
+closing cash. A synthetic fixture protects this distinction. Sampled RBC
+debits, CIBC option expirations, TD zero-cash reinvestments, and HSBC cash
+transfers match PDF quantities and cash signs. Remaining interval differences
+are unresolved evidence, not balancing adjustments; the net count reduction
+does not establish that every interval is correct.
+
+Geometry enrichment processed 362 sources and 3,096 pages: 19,150 exact and
+1,469 unique-token matches, with 298 ambiguous and 190 unmatched items left
+unlinked. Semantic hashes still match after geometry enrichment.
+
+Investor code now includes summary/downloads/review queue within Verify, explicit partial totals/coverage, chart
+gaps for unavailable periods, account-value-change labeling without benchmark
+overlays, consistent portfolio filters, native-currency CSV exports, supported
+Yahoo-short handling, translated query states, keyboard focus styling and
+route-level loading. A candidate review server is configured at port 5175.
+
+Validation: 226 Python tests and 17 frontend tests pass; Ruff and the production
+frontend build pass. Documentation is rebuilt and checked. Review API identity
+is `Trade History API`; overview, quality, Monthly, Performance, transactions,
+statements and all three CSV endpoints return 200 against the explicit candidate.
+Five exact source references have matching rectangles and hash-verified PDFs.
+The large Yahoo-skip-list header failure discovered during this check is fixed
+and has a Unicode/truncation regression. These HTTP checks are not visual UI QA.
+
+Cutover remains blocked on complete interval/source sign-off and desktop/narrow
+browser review. Computer-use reports no available browsers and cannot create
+an in-app tab, so visual navigation, masking tooltips and bidirectional PDF
+highlighting have not been verified in this audit. Local audit/check reports
+remain under `temp/investor-audit/`; they are private, disposable artifacts.
+
+## Historical implementation review — July 2026
+
 Implementation review: **2026-07-20**. Parser v2 and the reconciliation engine
 were validated in fixtures, full-corpus shadow builds, and a reproducible
 two-build fingerprint comparison. The signed shadow was cut over to the real
@@ -16,8 +321,8 @@ a timestamped local backup.
 - Ingestion stages one validated PDF source in a savepoint and activates it
   atomically. A failed parse, validation, staged write, or explicit skip keeps
   the prior active extraction.
-- The current worktree/shadow uses CIBC/RBC/TD parser version `2.7.0` and HSBC
-  `2.5.0`.
+- The current worktree uses CIBC `2.9.1`, HSBC `2.5.1`, RBC `2.8.6`, and TD
+  `2.10.2`.
   They retain semantic source page/line evidence, explicit snapshot scopes,
   and quarantine rather than fabricate unsupported values. Word/box geometry
   is rebuilt separately after semantic activation.
@@ -29,7 +334,7 @@ a timestamped local backup.
   evidence-specific rectangles and bidirectional pane-local selection, places
   financial rows first, and shows structured scope issues/reconciliation at
   the bottom. Its unresolved/incomplete/unreconciled filters are read-only.
-- Schema v11 constrains new ledger currencies to CAD/USD, validates canonical
+- Schema v13 constrains new ledger currencies to CAD/USD, validates canonical
   business dates/UTC timestamps and SHA-256 text, and stores replaceable PDF
   geometry separately from `ev2` semantic evidence. It adds explicit statement
   pages, scope blockers, structured reconciliation reasons, and printed

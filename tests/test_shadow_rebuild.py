@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -9,15 +11,70 @@ import pytest
 from ledger.db import sqlite as sqlite_db
 from ledger.ingest.pipeline import run_ingest
 from ledger.shadow import (
+    _build_one,
     _content_hash,
     build_shadow,
     cutover_shadow,
     export_curated_state,
+    import_identity_state,
     rollback_shadow,
     sign_off_report,
 )
 
-from .db_fixtures import seed_cash, seed_position, seed_source, seed_statement
+from .db_fixtures import _seed_evidence, seed_cash, seed_position, seed_source, seed_statement
+
+
+def test_shadow_reapplies_manual_transaction_identity_before_reconciliation(tmp_path):
+    source = tmp_path / "source.sqlite"
+    target = tmp_path / "target.sqlite"
+    account, instrument, statement = _seed_curated_source(source)
+    with sqlite_db.session(source) as conn:
+        evidence = _seed_evidence(conn, statement_id=statement, row_kind="transaction", row_index=999)
+        conn.execute("""
+            INSERT INTO transactions(account_id,statement_id,evidence_id,trade_date,txn_type,
+                instrument_id,quantity,net_amount,currency,resolution_source,resolution_method)
+            VALUES (?,?,?,'2024-01-15','buy',?,2,-20,'CAD','manual','reviewed_source')
+        """, (account, statement, evidence, instrument))
+    state = export_curated_state(source)
+    assert state.counts()["manual_resolutions"] == 1
+
+    def rebuild(path, *_):
+        with closing(sqlite3.connect(source)) as original, closing(sqlite3.connect(path)) as candidate:
+            original.backup(candidate)
+            candidate.execute("UPDATE transactions SET instrument_id=NULL, resolution_source='auto'")
+            candidate.commit()
+        return {}
+
+    _build_one(stage_db=target, state=state, statements_dir=tmp_path,
+               repo_root=tmp_path, log_dir=tmp_path / "logs", rebuild_runner=rebuild)
+    with sqlite_db.session(target) as conn:
+        row = conn.execute("SELECT instrument_id,resolution_source,quantity,net_amount FROM transactions").fetchone()
+    assert tuple(row) == (instrument, "manual", 2, -20)
+
+
+def test_shadow_preserves_reviewed_symbol_normalizations_idempotently(tmp_path):
+    source = tmp_path / "source.sqlite"
+    target = tmp_path / "target.sqlite"
+    _seed_curated_source(source)
+    with sqlite_db.session(source) as conn:
+        instrument = conn.execute("SELECT instrument_id FROM instruments WHERE symbol='ABC'").fetchone()[0]
+        conn.execute("""
+            INSERT INTO instrument_symbol_normalizations (
+                printed_symbol, canonical_symbol, asset_type, currency,
+                resolution_method, resolution_confidence, canonical_instrument_id, evidence
+            ) VALUES ('ABC1','ABC','equity','CAD','manual',1,?,'synthetic reviewed source')
+        """, (instrument,))
+    state = export_curated_state(source)
+    assert state.counts()["symbol_normalizations"] == 1
+    import_identity_state(target, state)
+    import_identity_state(target, state)
+    with sqlite_db.session(target) as conn:
+        rows = conn.execute("""
+            SELECT n.printed_symbol, n.evidence, i.symbol
+              FROM instrument_symbol_normalizations n
+              JOIN instruments i ON i.instrument_id=n.canonical_instrument_id
+        """).fetchall()
+    assert [tuple(row) for row in rows] == [("ABC1", "synthetic reviewed source", "ABC")]
 
 
 def _seed_curated_source(path: Path) -> tuple[int, int, int]:
@@ -186,6 +243,8 @@ def test_export_curated_state_is_read_only_and_excludes_inferred_cash(tmp_path):
         "market_symbols": 1,
         "journal_pairs": 1,
         "ticker_changes": 1,
+        "symbol_normalizations": 0,
+        "manual_resolutions": 0,
         "identifier_lookups": 1,
         "initial_positions": 1,
         "initial_cash": 1,

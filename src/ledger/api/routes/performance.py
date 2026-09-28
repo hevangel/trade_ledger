@@ -10,6 +10,7 @@ from fastapi import APIRouter, Query
 from ...config import DUCKDB_PATH
 from ...db import sqlite as sqlite_db
 from ...holdings import holding_dates, holdings_at
+from ..valuation import scope_blockers, valuation_totals, with_scope_blockers
 
 router = APIRouter(prefix="/performance", tags=["performance"])
 FORWARD_FILL_MAX_DAYS = 90
@@ -82,10 +83,11 @@ def _filter_rows(
                 ]
                 checkpoint = min(contributor_dates) if contributor_dates else None
             if checkpoint is None:
-                continue
+                row = {**row, "market_value": None, "price_status": "expired_checkpoint"}
+                checkpoint = as_of
             age = (date.fromisoformat(as_of) - date.fromisoformat(str(checkpoint))).days
             if age > max_checkpoint_age_days:
-                continue
+                row = {**row, "market_value": None, "price_status": "expired_checkpoint"}
         if row["asset_type"] == "cash":
             if not cash_allowed:
                 continue
@@ -172,7 +174,7 @@ def _total_rows(
         if dates[-1] < today:
             dates.append(today)
     symbols = {value.upper() for value in _csv_list(symbol)}
-    values: dict[tuple[str, str], float] = {}
+    values: dict[tuple[str, str], dict] = {}
     currencies: set[str] = set()
     for as_of in dates:
         rows = _filter_rows(
@@ -186,18 +188,22 @@ def _total_rows(
                 FORWARD_FILL_MAX_DAYS if forward_fill else None
             ),
         )
-        for row in rows:
-            currency = str(row["currency"])
+        coverage = valuation_totals(rows)
+        if not symbols and not asset_type and include_cash:
+            with_scope_blockers(coverage, scope_blockers(as_of, account_ids, path=path))
+        for currency, summary in coverage.items():
             currencies.add(currency)
-            key = (as_of, currency)
-            values[key] = values.get(key, 0.0) + float(row["market_value"] or 0.0)
+            values[as_of, currency] = summary
     if not currencies:
         return []
     return [
         {
             "as_of_date": as_of,
             "currency": currency,
-            "market_value": values.get((as_of, currency), 0.0),
+            **values.get((as_of, currency), {
+                "market_value": None, "known_value": 0.0, "holding_count": 0,
+                "valued_count": 0, "missing_count": 0, "reasons": ["no_checkpoint"],
+            }),
         }
         for as_of in dates
         for currency in sorted(currencies)

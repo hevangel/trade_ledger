@@ -1,0 +1,31 @@
+# Synthetic fixture: no real customer data.
+TD Direct Investing
+April 1, 2026 to April 30, 2026
+Account number: AB12CD
+Account type: Direct Trading - CDN
+Holdings in your account
+Canadian common shares
+ALPHA CORP (AAA) 10 SEG 20.00 200.00 210.00 10.00 50.00%
+Options
+CALL-100 U'26 DC@25 8 1.060 100.00 848.00 748.00 5.00%
+PUT -100 U'26 10 2.000 N/D 2,000.00 N/D 10.00%
+DC@20
+CALL-100 5ABC'27 -2 0.750 -150.00 -150.00 0.00 -1.00%
+JA@35
+4The Canadian dollar conversion rate we used to convert your month-end market values to US dollars is 0 .7200
+4C=Canadian dollars
+TD Waterhouse Canada Inc. - Member of the Canadian Investor Protection Fund. Page 1 of 4
+Statement for April 1 to April 30, 2026 Page 3 of 3
+Totalequities 200.00 210.00 50.00
+Totalcash&cashequivalents 900.00 900.00 50.00
+Activity in your account this period
+Beginning cash balance $1,000.00
+Apr 15 Web Banking RQ502 TSF TO 1234567 -100.00 900.00
+Withdrawal
+Apr 30 Security Position RBC QUBE CDN 0.001 0.00 900.00
+Adjustment EQ-F/NL'FRAC
+Apr 30 Dividend RBC OSH CD 1.250 0.00 900.00
+Reinvestment Plan EQTY-F/NL'FRAC VALUE =
+12.50
+Apr 30 Adjustment PUT -100 XYZ'27 JA@15 -90 0.00 900.00
+Ending cash balance $900.00

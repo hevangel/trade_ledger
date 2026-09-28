@@ -118,7 +118,7 @@ source PDFs or stored `.txt` dumps, overwrites a deterministic JSONL report
 `--fail-on-errors` in a gate where invalid/unclaimed/crashed outputs must
 return non-zero.
 
-`ledger db init` creates or upgrades schema version 10. The API/server does not
+`ledger db init` creates or upgrades schema version 12. The API/server does not
 silently migrate a database at startup; run `db init` deliberately before
 serving an older database. For an existing real ledger, use the guarded shadow
 workflow below rather than treating a compatibility migration as live cutover.
@@ -196,6 +196,53 @@ The review server mounts the API at `/api` and serves SPA fallbacks from
 bound, causing different routes to read different databases and Verify links
 to return 404.
 
+## Nightly market-data refresh (Jenkins)
+
+The repo-root `Jenkinsfile` defines a nightly pipeline that refreshes public
+market data. It runs `ledger market refresh-all` (held-symbol prices,
+profiles, dividends, splits, financials, earnings, implied-vol snapshots, and
+FX) followed by `ledger market refresh-benchmarks` (SPY/QQQ/…, which are not
+holdings and are skipped by `refresh-all`).
+
+The job runs on the local Jenkins controller (`http://localhost/jenkins`,
+nginx-proxied), a Linux **container** with no Python/uv — the same layout as
+the knowledge-base and portfolio-dashboard nightlies. The repo is
+bind-mounted into the Jenkins container at
+`/work/chanmainvest/trade_history` (host `B:\`), the pipeline pins its
+`sh` steps there with `customWorkspace`, and every stage shells out to the
+one-shot `market-refresh` Docker service (`docker compose run --rm
+market-refresh …`; image `trade-history-market:latest`, built from the repo's
+own Dockerfile each run). The service bind-mounts `data/` and `logs/` using
+the **absolute host path** in the gitignored `.env`
+(`WORKSPACE_DIR_HOST=/host_mnt/b/chanmainvest/trade_history`): sibling
+containers spawned via the Docker socket resolve bind sources inside the
+Docker Desktop VM, so a relative path silently orphans the write there (see
+`knowledge_base/doc/jenkins-pipeline.md`). The same file keeps host-side
+`docker compose run --rm market-refresh …` working (`.` default).
+
+The preflight stage refuses to run when `data/market.duckdb` is missing
+(`ledger.config` mkdirs missing data dirs, so a wrong bind path would
+otherwise scrape into a fresh empty database), and retries for up to a minute
+while another process holds the DuckDB file lock — DuckDB allows a single
+attaching process at a time, and a running Trade History API server attaches
+`market.duckdb` lazily (read-only) on viz/performance/monthly requests.
+
+Scheduling: the Jenkinsfile declares `cron('30 4 * * *')`, staggered after
+`knowledge-base-nightly` (03:00) and the portfolio-dashboard job (03:30). The
+job must also carry a job-level **Build periodically** trigger at the same
+spec: the Jenkinsfile cron only re-arms after a build completes, and every
+config.xml re-post resets the job's triggers, so a re-post without a manual
+build silently kills the nightly. The job definition mirrors
+`knowledge-base-nightly` (Pipeline script with sandbox enabled); the
+job-creation recipe — REST API with a session crumb, credentials in
+`knowledge_base/.env` (`JENKINS_URL`/`JENKINS_USER`/`JENKINS_PASS`, never
+committed) — is in `knowledge_base/doc/jenkins-pipeline.md`. Re-post the job
+config after Jenkinsfile edits (or re-create it from the committed file).
+
+The pipeline writes only `data/market.duckdb` and `logs/`, and never pulls,
+pushes, or commits git state. Statement ingest, symbol repair,
+reconciliation, and ledger mutation remain CLI-only.
+
 ## LLM resolver configuration
 
 `ledger ingest resolve-instruments --verify-yahoo --llm` enables the LLM
@@ -234,6 +281,12 @@ database files, or logs containing statement text. Standard logs and market
 scrape events retain their own historical-event semantics.
 
 ## Validation
+
+On Windows installations where the `pytest` launcher cannot canonicalize its
+path, use `uv run python -m pytest`. Keep `UV_CACHE_DIR` and pytest `--basetemp`
+under repository `temp/` for disposable validation artifacts. If Windows sandbox
+ACLs deny access to pytest-created directories, running the same command outside
+the sandbox resolves that environment failure; do not suppress failing tests.
 
 ```powershell
 uv run pytest -q

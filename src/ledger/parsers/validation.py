@@ -91,6 +91,8 @@ def instrument_key(instrument: ParsedInstrument) -> str:
         option_strike=instrument.option_strike,
         option_type=instrument.option_type,
         option_multiplier=instrument.option_multiplier,
+        security_key=instrument.security_key,
+        listing_start_date=instrument.listing_start_date,
     )
 
 
@@ -250,7 +252,19 @@ def _instrument(
             row_kind=row_kind,
             row_index=row_index,
         )
-    if not instrument.symbol.strip():
+    if instrument.listing_start_date is not None:
+        _iso_date(report, instrument.listing_start_date,
+                  code="invalid_listing_start_date", statement_index=statement_index,
+                  row_kind=row_kind, row_index=row_index)
+        if instrument.asset_type == "option":
+            _issue(report, "invalid_listing_generation", "option identity uses contract terms",
+                   statement_index=statement_index, row_kind=row_kind, row_index=row_index)
+    identified_claim = (
+        instrument.asset_type in {"other", "equity"} and instrument.security_key
+        and instrument.issuer_key and instrument.issuer_name and instrument.security_name
+        and instrument.resolution_method == "reviewed_security_identifier"
+    )
+    if not instrument.symbol.strip() and not identified_claim:
         _issue(
             report,
             "missing_symbol",
@@ -448,6 +462,27 @@ def _validate_statement(
                 and not transaction.net_amount
                 and transaction.quantity is not None
             )
+            # An RBC prior-year return of capital adjusts book cost only
+            # (cash_delta forced to 0, no position move): the printed date is
+            # the tax-year the adjustment belongs to and the printing
+            # statement is its only appearance.
+            book_cost_roc = (
+                transaction.txn_type == "return_of_capital"
+                and transaction.cash_delta == 0.0
+                and transaction.quantity is None
+            )
+            book_cost_adjustment = (
+                transaction.txn_type == "adjustment"
+                and transaction.cash_delta == 0.0
+                and transaction.quantity is None
+                and "NOTIONAL DISTRIBUTION" in transaction.raw_line.upper()
+                and "ADJUSTMENT TO BOOK COST" in transaction.raw_line.upper()
+            )
+            statement_period_cash = (
+                transaction.cash_effective_precision == "statement_period"
+                and transaction.cash_effective_date is None
+                and (transaction.cash_delta is not None or transaction.net_amount is not None)
+            )
             _issue(
                 report,
                 "transaction_date_outside_period",
@@ -455,7 +490,9 @@ def _validate_statement(
                     f"transaction date {transaction.trade_date} is outside "
                     f"{statement.period_start}..{statement.period_end}"
                 ),
-                severity="warning" if drip_echo else "error",
+                severity="warning" if (
+                    drip_echo or statement_period_cash or book_cost_roc or book_cost_adjustment
+                ) else "error",
                 statement_index=statement_index,
                 row_kind=row_kind,
                 row_index=row_index,
@@ -474,6 +511,27 @@ def _validate_statement(
                 report,
                 transaction.cash_effective_date,
                 code="invalid_cash_effective_date",
+                statement_index=statement_index,
+                row_kind=row_kind,
+                row_index=row_index,
+            )
+        if transaction.cash_effective_precision not in {"exact", "statement_period"}:
+            _issue(
+                report,
+                "invalid_cash_effective_precision",
+                f"unsupported cash effective precision: {transaction.cash_effective_precision!r}",
+                statement_index=statement_index,
+                row_kind=row_kind,
+                row_index=row_index,
+            )
+        if (
+            transaction.cash_effective_precision == "statement_period"
+            and transaction.cash_effective_date is not None
+        ):
+            _issue(
+                report,
+                "statement_period_cash_has_exact_date",
+                "statement-period cash must not claim an exact effective date",
                 statement_index=statement_index,
                 row_kind=row_kind,
                 row_index=row_index,

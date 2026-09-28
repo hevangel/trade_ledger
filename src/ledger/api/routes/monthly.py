@@ -10,6 +10,7 @@ from fastapi import APIRouter, Query
 
 from ...config import DUCKDB_PATH
 from ...holdings import holding_dates, holdings_at, latest_holdings_date
+from ..valuation import scope_blockers, valuation_totals, with_scope_blockers
 
 router = APIRouter(prefix="/monthly", tags=["monthly"])
 
@@ -66,25 +67,25 @@ def _fx_rate(base: str, quote: str, as_of: str) -> tuple[float | None, str | Non
     return None, None
 
 
-def _snapshot_totals(rows: list[dict], as_of: str) -> dict:
-    native: dict[str, float] = {}
-    for row in rows:
-        currency = row.get("currency") or ""
-        if not currency:
-            continue
-        native[currency] = native.get(currency, 0.0) + float(row.get("market_value") or 0.0)
+def _snapshot_totals(rows: list[dict], as_of: str, blockers: dict[str, int] | None = None) -> dict:
+    coverage = with_scope_blockers(valuation_totals(rows), blockers or {})
+    native = {currency: item["market_value"] for currency, item in coverage.items()}
     usd_to_cad, cad_fx_date = _fx_rate("USD", "CAD", as_of)
     cad_to_usd, usd_fx_date = _fx_rate("CAD", "USD", as_of)
     combined: dict[str, float | str | None] = {}
-    if usd_to_cad is not None:
+    complete = bool(native) and all(value is not None for value in native.values()) and not (set(native) - {"CAD", "USD"})
+    if usd_to_cad is not None and complete:
         combined["CAD"] = native.get("CAD", 0.0) + native.get("USD", 0.0) * usd_to_cad
         combined["usd_cad"] = usd_to_cad
         combined["cad_fx_date"] = cad_fx_date
-    if cad_to_usd is not None:
+    if cad_to_usd is not None and complete:
         combined["USD"] = native.get("USD", 0.0) + native.get("CAD", 0.0) * cad_to_usd
         combined["cad_usd"] = cad_to_usd
         combined["usd_fx_date"] = usd_fx_date
-    return {"native": native, "combined": combined}
+    combined.update(usd_cad=usd_to_cad, cad_usd=cad_to_usd,
+                    cad_fx_date=cad_fx_date, usd_fx_date=usd_fx_date)
+    return {"native": native, "combined": combined, "coverage": coverage,
+            "known_native": {currency: item["known_value"] for currency, item in coverage.items()}}
 
 
 @router.get("/dates")
@@ -111,7 +112,7 @@ def snapshot(
     return {
         "as_of_date": month_end or "",
         "rows": rows,
-        "totals": _snapshot_totals(rows, month_end) if month_end else {},
+        "totals": _snapshot_totals(rows, month_end, scope_blockers(month_end, accts)) if month_end else {},
     }
 
 

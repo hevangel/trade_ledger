@@ -242,7 +242,15 @@ def holdings_by_sector(
             "price_data_through": _price_data_through(), "rows": rows}
 
 
-_ASSET_SPARK_WINDOWS = [("1w", 7), ("1mo", 30), ("3mo", 90), ("1y", 365), ("3y", 366 * 3)]
+_ASSET_SPARK_WINDOWS = {
+    "1mo": 30,
+    "3mo": 90,
+    "6mo": 183,
+    "1y": 365,
+    "3y": 366 * 3,
+    "5y": 366 * 5,
+    "10y": 366 * 10,
+}
 _SPARK_POINTS = 24
 
 
@@ -273,14 +281,16 @@ def assets(
         date | None, Query(description="ISO date; defaults to latest")
     ] = None,
     account_id: str | None = Query(None),
+    window: Annotated[str | None, Query(pattern="^(1mo|3mo|6mo|1y|3y|5y|10y)$")] = None,
 ) -> dict:
     """One row per held asset at the selected date: price, market cap,
-    realized (historical) volatility, option-implied IV, and per-window
-    sparkline series (1w/1mo/3mo/1y/3y) with the window's % change."""
+    realized (historical) volatility, option-implied IV, and one price
+    sparkline over the requested window with its % change."""
+    window = window or "1mo"
     accts = _csv_ints(account_id)
     as_of = _resolve_as_of(month_end.isoformat() if month_end is not None else None)
     if not as_of:
-        return {"as_of_date": None, "rows": []}
+        return {"as_of_date": None, "rows": [], "window": window}
     # Holdings resolve to the latest complete checkpoint on or before the
     # selected date, but prices/IV/vol windows clamp to the selected date
     # itself so the default view shows the freshest market data.
@@ -311,7 +321,8 @@ def assets(
         if label not in entry["accounts"]:
             entry["accounts"].append(label)
     if not agg:
-        return {"as_of_date": as_of, "rows": [], "price_data_through": _price_data_through()}
+        return {"as_of_date": as_of, "rows": [], "window": window,
+                "price_data_through": _price_data_through()}
 
     symbols = sorted(agg)
     profiles = _symbol_profiles(symbols)
@@ -319,7 +330,9 @@ def assets(
     con = _duck()
     try:
         end = date.fromisoformat(end_text)
-        window_start = (end - timedelta(days=_ASSET_SPARK_WINDOWS[-1][1] + 14)).isoformat()
+        # pcts cover every window, so always fetch the longest span; the
+        # chart sparkline slices this series down to the selected window.
+        window_start = (end - timedelta(days=max(_ASSET_SPARK_WINDOWS.values()) + 14)).isoformat()
         ph = ",".join(["?"] * len(symbols))
         price_rows = con.execute(
             f"SELECT symbol, trade_date, close, adj_close FROM daily_prices "
@@ -355,20 +368,25 @@ def assets(
             price = priced[2]
         price_date = str(priced[0]) if priced else None
         adj = [a if a is not None else c for _, c, a in points if a is not None or c is not None]
-        sparks = {}
-        for label, days in _ASSET_SPARK_WINDOWS:
-            # Values inside the window; the % change spans the visible
-            # sparkline (first→last available adjusted close in the window).
-            win_end = end - timedelta(days=days)
+
+        def _window_pct(series: list[tuple], days: int) -> float | None:
+            # % change across the visible window (first→last available close).
             vals = [(a if a is not None else c)
-                    for d, c, a in points if d > win_end and (a is not None or c is not None)]
-            pct = None
+                    for d, c, a in series if d > end - timedelta(days=days)
+                    and (a is not None or c is not None)]
             if len(vals) >= 2 and vals[0]:
-                pct = (vals[-1] / vals[0] - 1.0) * 100.0
-            sparks[label] = {
-                "points": [round(v, 4) for v in _downsample(vals, _SPARK_POINTS)],
-                "pct": pct,
-            }
+                return (vals[-1] / vals[0] - 1.0) * 100.0
+            return None
+
+        # The chart is the selectable part; every window's % stays in the columns.
+        pcts = {label: _window_pct(points, days) for label, days in _ASSET_SPARK_WINDOWS.items()}
+        chart_vals = [(a if a is not None else c)
+                      for d, c, a in points if d > end - timedelta(days=_ASSET_SPARK_WINDOWS[window])
+                      and (a is not None or c is not None)]
+        spark = {
+            "points": [round(v, 4) for v in _downsample(chart_vals, _SPARK_POINTS)],
+            "pct": pcts[window],
+        }
         profile = profiles.get(sym, {})
         # No Yahoo listing (bank fund codes, delisted names): fall back to the
         # broker's checkpoint unit value (printed market_value ÷ quantity),
@@ -390,10 +408,12 @@ def assets(
             "hv_30d": _historical_vol(adj),
             "iv": iv_at.get(sym, (None, None))[0],
             "iv_date": str(iv_at[sym][1]) if sym in iv_at else None,
-            "sparks": sparks,
+            "pcts": pcts,
+            "spark": spark,
         })
     rows.sort(key=lambda r: r["market_value"], reverse=True)
-    return {"as_of_date": as_of, "rows": rows, "price_data_through": _price_data_through()}
+    return {"as_of_date": as_of, "rows": rows, "window": window,
+            "price_data_through": _price_data_through()}
 
 
 @router.get("/correlation")

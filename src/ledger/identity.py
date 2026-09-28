@@ -43,6 +43,8 @@ def canonical_instrument_key(
     option_strike: float | None = None,
     option_type: str | None = None,
     option_multiplier: int = 100,
+    security_key: str | None = None,
+    listing_start_date: str | None = None,
 ) -> str:
     """Return the canonical security identity used by every ledger table.
 
@@ -52,6 +54,14 @@ def canonical_instrument_key(
     """
     kind = _token(asset_type)
     native_currency = _token(currency)
+    if listing_start_date and kind != "OPTION":
+        return "|".join((INSTRUMENT_KEY_VERSION, kind, _token(symbol, compact=True),
+                         native_currency, "LISTED", _token(listing_start_date)))
+    if kind in {"OTHER", "EQUITY"} and not symbol.strip() and security_key:
+        # Non-traded securities can have a reviewed security identifier without
+        # any broker ticker. Keep the identifier in its own key namespace.
+        return "|".join((INSTRUMENT_KEY_VERSION, kind, "SECURITY",
+                         _token(security_key), native_currency))
     if kind == "OPTION":
         root = _token(option_root or symbol, compact=True)
         return "|".join(

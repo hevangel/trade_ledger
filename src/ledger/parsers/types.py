@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-PARSER_CONTRACT_VERSION = "6"
+PARSER_CONTRACT_VERSION = "7"
 
 # Canonical transaction-type vocabulary. See schema.sql for definitions.
 TxnType = Literal[
@@ -69,6 +69,7 @@ class ParsedInstrument:
     security_name: str | None = None
     journalable: bool = False
     market_symbol: str | None = None
+    listing_start_date: str | None = None
 
 
 @dataclass
@@ -92,6 +93,7 @@ class ParsedTxn:
     position_delta: float | None = None
     cash_delta: float | None = None
     cash_effective_date: str | None = None
+    cash_effective_precision: str = "exact"
     resolution_method: str | None = None
     resolution_confidence: float | None = None
     resolution_evidence: SourceSpan | None = None
@@ -101,6 +103,8 @@ class ParsedTxn:
     # into an undated alias.
     related_instrument: ParsedInstrument | None = None
     corporate_action_ratio: float | None = None
+    cash_group_reference: str | None = None
+    cash_group_evidence: str | None = None
 
 
 @dataclass

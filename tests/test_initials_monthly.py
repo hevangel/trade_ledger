@@ -170,6 +170,54 @@ def test_infer_initials_preserves_curated_rows_and_tags_cash(tmp_path):
     assert infer_initials(db_path) == {"positions": 1, "cash": 1}
 
 
+def test_period_cash_blocks_only_unsupported_initial_interval(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        account_id, january = _seed_account(conn)
+        february_source = seed_source(conn, "Statements/Test/february.pdf")
+        february = seed_statement(
+            conn,
+            account_id=account_id,
+            source_file_id=february_source,
+            period_start="2024-02-01",
+            period_end="2024-02-29",
+        )
+        seed_cash(conn, statement_id=january, currency="CAD", closing_balance=110)
+        seed_cash(conn, statement_id=january, currency="USD", closing_balance=500)
+        conn.execute(
+            "INSERT INTO transactions(account_id, statement_id, trade_date, txn_type, "
+            "cash_delta, cash_effective_date, cash_effective_precision, currency) "
+            "VALUES (?, ?, '2023-12-31', 'dividend', 10, NULL, "
+            "'statement_period', 'CAD')",
+            (account_id, january),
+        )
+        conn.execute(
+            "INSERT INTO transactions(account_id, statement_id, trade_date, txn_type, "
+            "cash_delta, cash_effective_date, cash_effective_precision, currency) "
+            "VALUES (?, ?, '2024-01-31', 'dividend', 20, NULL, "
+            "'statement_period', 'USD')",
+            (account_id, february),
+        )
+        conn.execute(
+            "INSERT INTO initial_cash(account_id, as_of_date, currency, balance, notes) "
+            "VALUES (?, '2023-12-31', 'CAD', 90, 'manual: reviewed opening cash')",
+            (account_id,),
+        )
+
+    assert infer_initials(db_path) == {"positions": 0, "cash": 1}
+    with sqlite_db.session(db_path) as conn:
+        rows = conn.execute(
+            "SELECT currency, balance, notes FROM initial_cash ORDER BY currency"
+        ).fetchall()
+
+    assert [(row["currency"], row["balance"], row["notes"].split(":", 1)[0])
+            for row in rows] == [
+        ("CAD", 90.0, "manual"),
+        ("USD", 500.0, "inferred"),
+    ]
+
+
 def test_infer_initials_counts_only_latest_same_period_statement(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     sqlite_db.init_db(db_path)

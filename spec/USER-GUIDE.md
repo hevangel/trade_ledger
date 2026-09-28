@@ -218,6 +218,27 @@ just close the terminal.
 
 ## 4. The tabs
 
+### Verify: summary, downloads and review queue (default)
+
+Verify opens directly to the statement workspace. Expand the portfolio summary
+above it to see the active portfolio in each native currency. A dash means
+a complete total is unavailable; the labeled known-value subtotal shows the
+amount that can currently be valued. Coverage counts and expandable reasons
+explain gaps, stale prices, incomplete extraction, and reconciliation issues.
+The statement/price-date table shows how current each holding is. The review
+queue is separately expandable and searchable by account, date or issue label;
+choose an entry to open that statement
+and focus its controls. The existing PDF view and two-way highlights work as before.
+Both panels start collapsed so they do not push the PDF out of view. The old
+`/overview` address redirects here.
+
+**Holdings CSV** and **Transactions CSV** download the active portfolio's
+native-currency records, broker identity, dates, quality and source IDs.
+Holdings are at the displayed snapshot date; transactions include its full
+history. Reported book cost is the broker's figure and is not tax cost basis.
+Negative holdings stay negative in this general export. Downloads do not upload
+anything to Yahoo or another external service.
+
 ### 4.1 Transactions
 
 Every event the parser produced, filterable by:
@@ -294,29 +315,36 @@ database, across all accounts in the active portfolio.
   that Yahoo Finance's "Import a CSV" portfolio flow accepts (one row per
   holding: symbol, empty trade date, average cost, quantity). Only instruments
   with a verified/candidate Yahoo symbol mapping are included; short and
-  other non-positive positions are exported with quantity `0` (Yahoo rejects
-  negative share lots); cash rows and incomplete holdings are skipped, and a
-  note under the
-  toolbar lists every skipped symbol so unmapped ones can be repaired via the
-  Yahoo symbol resolution workflow.
+  other non-positive positions are skipped because Yahoo rejects negative
+  share lots; cash rows and incomplete holdings are skipped too, and a note
+  under the toolbar lists each skipped symbol and reason.
 
 ### 4.3 Performance
 
 Total portfolio value over time, including cash.
 
+Percentages are **Account value change**, which includes deposits, withdrawals
+and transfers. They are not cash-flow-adjusted investment returns. Benchmark
+overlays are unavailable until compatible return calculations exist. Missing,
+stale or incomplete valuations appear as gaps; partial known-value subtotals
+and coverage appear above the chart. Comparisons from a zero or unknown starting
+value are unavailable. The All accounts override is explicit; otherwise selected
+accounts remain inside the active portfolio.
+
 - **Period** buttons: 1m / 3m / 6m / 1y / 3y / 5y / 10y / max / custom.
 - **Currency**: CAD / USD / Both.
-- **Show as %** — rebases all series to 100 at the start of the window;
+- **Account value change (%)** — shows change from zero percent at the start of the window;
   forced on if "Hide $ values" is set in Settings.
 - **Portfolio / institution / account** filters (multi-select).
 - The separate cash chart remains available as a cash-only breakdown and
   toggles off automatically when "Hide $ values" is on.
 
-The chart keeps CAD and USD as separate native-currency series; it does not add
-them together. It evaluates the same complete-scoped holdings rules as Monthly
+The chart keeps CAD and USD as separate native-currency series. An optional
+combined CAD-equivalent line uses dated FX for presentation, with the final
+plotted period's rate/date shown. It evaluates the same scoped holdings rules as Monthly
 and Visualisations. An account carries its most recent trusted state forward
-for at most 90 days; older state is omitted as stale instead of remaining in
-the current portfolio forever. Parser v2 can emit complete scopes
+for at most 90 days; older state becomes unavailable and cannot create a false
+zero total. Parser v2 can emit complete scopes
 for recognized sections; existing active/live v1 rows remain conservatively
 `unknown`, so they may carry an old holding forward until a reviewed re-ingest
 or shadow rebuild. The Monthly quality cell and Verify-extraction tab expose
@@ -400,9 +428,16 @@ account filters inside the tab:
   freshest data). Each row shows the latest Yahoo price when available, or a
   `~`-prefixed broker-reported unit value when no Yahoo quote exists, plus
   Yahoo market cap, 30-day realized (historical) volatility, the latest
-  option-implied IV with its date, and five Excel-style sparklines (1w / 1mo /
-  3mo / 1y / 3y) whose stroke shades red or green by the size of the window's
-  loss or gain with the signed percentage overlaid. The Value column is
+  option-implied IV with its date, signed % columns for every window
+  (1mo / 3mo / 6mo / 1y / 3y / 5y / 10y), and one Excel-style sparkline
+  chart whose window is picked from the **Window** dropdown next to the
+  date picker (same choices, default 1mo); its stroke shades red or
+  green by the size of the window's loss or gain with the signed percentage
+  overlaid; the chart column sits between IV and the 1mo column. The **Aa**
+  icon on the Symbol header toggles rows between full names (ticker, company
+  name, and accounts) and ticker-only. Clicking a ticker opens that symbol in
+  the Research tab. The
+  Value column is
   intentionally hidden; click any remaining column header to sort and click
   again to reverse the order. Unpriced assets and not-yet-scraped columns show
   "—"; run `uv run ledger market refresh-iv` to populate or update the IV
@@ -411,6 +446,24 @@ account filters inside the tab:
 ### 4.6 Verify extraction
 
 Visually double-check that the parser extracted each statement correctly.
+
+A recovered holding can have a known security and quantity while its statement
+value remains unavailable (`N/D`). Such holdings can pass share reconciliation
+and still leave the statement in the review queue for valuation checks. A
+nontraded escrow claim may have a reviewed security identifier and no ticker;
+it remains separate from the company's former listed shares.
+Nontraded common shares, such as Nortel and Battery Technologies, can also
+retain a reviewed security identifier without a ticker. Their unavailable
+statement values remain blank. An explicit defunct-security removal records
+the printed share reduction and cash amount.
+
+A ticker reused by a different company can also appear as two distinct
+holdings. Historical ARNC (Arconic Inc., later Howmet) stays separate from
+Arconic Corporation, which began using ARNC in April 2020.
+The same applies to Alcoa Inc. and Alcoa Corporation. A historical listing
+without its own provider mapping stays unpriced between statement checkpoints
+instead of borrowing the other company's quote.
+
 The screen has two sides:
 
 - **Left** renders only the original physical PDF pages owned by the selected
@@ -586,7 +639,7 @@ It intentionally does not offer arbitrary shell access.
 |---|---|---|
 | Vite crashes with `Failed to resolve` on Windows | Vite realpath'd the workspace onto another drive | Already fixed via `resolve.preserveSymlinks: true` in `frontend/vite.config.ts` |
 | Treemap is blank | Picked a date with no snapshot | Pick a date ≥ your earliest statement; the API falls back to the latest available |
-| Performance chart drops to zero | Holdings were sold, filtered, or omitted by a checkpoint explicitly marked complete | Check Verify/current-state warnings; broaden filters, or pass `forward_fill=false` to `/api/performance/total` for raw sums |
+| Performance chart has gaps | A valuation/checkpoint is unavailable, stale, incomplete, or excluded by the selected scope | Read the coverage reasons and review the linked statement; a known-value subtotal is not a complete portfolio valuation |
 | `BOUGHT` appears as a symbol in RBC rows | Pre-fix bug | Run `uv run ledger ingest repair-symbols` or re-ingest after pulling. The parser now strips leading verbs and applies a small name-to-ticker map (e.g. iShares 20+ → TLT) |
 | Empty option symbol on a CIBC `option_expiration` row | Pre-fix bug | Run `uv run ledger ingest repair-symbols` or re-ingest. The parser now recognizes `CALL ROOT MON DD YYYY STRIKE` shapes |
 

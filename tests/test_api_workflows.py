@@ -413,7 +413,7 @@ def test_performance_total_clears_omitted_sold_out_positions_and_includes_cash(t
     abc_rows = _total_rows(symbol="ABC", include_cash=False, path=db_path)
     by_date = {row["as_of_date"]: row["market_value"] for row in abc_rows}
     assert by_date["2024-01-31"] == 100.0
-    assert by_date["2024-02-29"] == 0.0
+    assert by_date["2024-02-29"] is None  # No selected row is not proof of a valued zero.
 
     total_rows = _total_rows(path=db_path)
     total_by_date = {row["as_of_date"]: row["market_value"] for row in total_rows if row["currency"] == "CAD"}
@@ -524,7 +524,8 @@ def test_incomplete_scope_never_clears_prior_complete_holdings(tmp_path):
         for row in performance
         if row["as_of_date"] == "2024-02-29"
     }
-    assert february == {"CAD": 110.0}
+    assert february == {"CAD": None}
+    assert next(row for row in performance if row["as_of_date"] == "2024-02-29")["known_value"] == 110.0
 
 
 def test_monthly_holdings_include_cash_rows_and_converted_totals(tmp_path, monkeypatch):
@@ -767,7 +768,8 @@ def test_composite_holding_contract_is_shared_across_monthly_performance_and_viz
     assert composite["market_price"] == 12.0
     assert composite["market_value"] == 360.0
     assert composite["price_status"] == "market"
-    assert snapshot["totals"]["native"] == {"CAD": 360.0}
+    assert snapshot["totals"]["native"] == {"CAD": None}
+    assert snapshot["totals"]["known_native"] == {"CAD": 360.0}
 
     diff = monthly_route.diff(
         a=date(2024, 1, 31),
@@ -800,7 +802,8 @@ def test_composite_holding_contract_is_shared_across_monthly_performance_and_viz
         row["currency"]: row["market_value"]
         for row in performance
         if row["as_of_date"] == "2024-02-29"
-    } == {"CAD": 360.0}
+    } == {"CAD": None}
+    assert next(row for row in performance if row["as_of_date"] == "2024-02-29")["known_value"] == 360.0
     visualisation = viz_route.holdings_by_sector(
         month_end=date(2024, 2, 29),
         account_id=None,
@@ -920,6 +923,9 @@ def test_assets_table_price_mktcap_hv_iv_and_sparklines(tmp_path, monkeypatch):
         instrument_id = sqlite_db.upsert_instrument(
             conn, asset_type="equity", symbol="ABC", currency="CAD",
         )
+        fund_id = sqlite_db.upsert_instrument(
+            conn, asset_type="mutual_fund", symbol="RBF607", currency="CAD",
+        )
         seed_position(
             conn,
             statement_id=statement_id,
@@ -928,20 +934,30 @@ def test_assets_table_price_mktcap_hv_iv_and_sparklines(tmp_path, monkeypatch):
             market_value=140,
             currency="CAD",
         )
+        seed_position(
+            conn,
+            statement_id=statement_id,
+            instrument_id=fund_id,
+            quantity=20,
+            market_value=300,
+            currency="CAD",
+        )
 
     from ledger.db import duckdb_store
     duckdb_store.init_db(market_path)
     market = duckdb.connect(str(market_path))
     try:
-        # ~20 business days of closes ending 2024-02-05; 1w window = last 5.
+        # ~20 business days of closes ending 2024-02-05, plus two December
+        # sessions that sit inside a 3mo window but outside the 1mo default.
         dates = [
+            "2023-12-08", "2023-12-15",
             "2024-01-08", "2024-01-09", "2024-01-10", "2024-01-11", "2024-01-12",
             "2024-01-15", "2024-01-16", "2024-01-17", "2024-01-18", "2024-01-19",
             "2024-01-22", "2024-01-23", "2024-01-24", "2024-01-25", "2024-01-26",
             "2024-01-29", "2024-01-30", "2024-01-31", "2024-02-01", "2024-02-02",
             "2024-02-05",
         ]
-        closes = [20 + ((i * 7) % 5) * 0.5 for i in range(len(dates) - 1)] + [22.0]
+        closes = [19.0, 19.5] + [20 + ((i * 7) % 5) * 0.5 for i in range(len(dates) - 3)] + [22.0]
         for d, c in zip(dates, closes, strict=False):
             market.execute(
                 "INSERT INTO daily_prices VALUES ('ABC', NULL, 'CAD', ?, NULL, NULL, NULL, ?, ?, NULL)",
@@ -964,12 +980,13 @@ def test_assets_table_price_mktcap_hv_iv_and_sparklines(tmp_path, monkeypatch):
 
     out = viz_route.assets(month_end=date(2024, 2, 5), account_id=None)
     assert out["as_of_date"] == "2024-01-31"
-    assert len(out["rows"]) == 1
-    row = out["rows"][0]
-    assert row["symbol"] == "ABC"
+    assert len(out["rows"]) == 2
+    row = next(r for r in out["rows"] if r["symbol"] == "ABC")
+    fund = next(r for r in out["rows"] if r["symbol"] == "RBF607")
     assert row["quantity"] == 5
     assert row["market_value"] == 140
     assert row["price"] == 22.0
+    assert row["price_source"] == "yahoo"
     assert row["price_date"] == "2024-02-05"
     assert row["market_cap"] == 7.0e9
     assert row["name"] == "ABC Inc"
@@ -978,17 +995,45 @@ def test_assets_table_price_mktcap_hv_iv_and_sparklines(tmp_path, monkeypatch):
     assert row["iv_date"] == "2024-02-02"
     assert row["accounts"] == ["TST•A1"]
 
-    # 1w sparkline spans the last 5 sessions ending 2024-02-05.
-    week = row["sparks"]["1w"]
-    assert week["points"][-1] == 22.0
-    assert len(week["points"]) == 5
-    expected_pct = (22.0 / week["points"][0] - 1.0) * 100.0
-    assert abs(week["pct"] - expected_pct) < 1e-9
-    # Longer windows downsample to at most 24 points.
-    assert len(row["sparks"]["1y"]["points"]) <= 24
-    assert row["sparks"]["1y"]["pct"] is not None
+    # No Yahoo listing: unit value falls back to the broker's printed
+    # market_value ÷ quantity and is flagged so the UI can dim it.
+    assert fund["price_source"] == "broker"
+    assert abs(fund["price"] - 15.0) < 1e-9
+    assert fund["market_cap"] is None
+    assert fund["iv"] is None
+
+    # Default window is 1mo: the sparkline excludes the December sessions.
+    assert out["window"] == "1mo"
+    month = row["spark"]
+    assert month["points"][-1] == 22.0
+    assert month["points"][0] == 20.0
+    expected_pct = (22.0 / month["points"][0] - 1.0) * 100.0
+    assert abs(month["pct"] - expected_pct) < 1e-9
+    # Every window keeps its % in the columns; 6mo spans December forward.
+    assert set(row["pcts"]) == {"1mo", "3mo", "6mo", "1y", "3y", "5y", "10y"}
+    assert abs(row["pcts"]["1mo"] - expected_pct) < 1e-9
+    dec_pct = (22.0 / 19.0 - 1.0) * 100.0
+    assert abs(row["pcts"]["6mo"] - dec_pct) < 1e-9
+    # Windows older than the series span its whole visible history.
+    assert abs(row["pcts"]["3y"] - dec_pct) < 1e-9
+
+    # A longer window re-slices the same series and includes December;
+    # downsampled sparklines never exceed 24 points.
+    longer = viz_route.assets(month_end=date(2024, 2, 5), account_id=None, window="3y")
+    long_row = next(r for r in longer["rows"] if r["symbol"] == "ABC")
+    assert longer["window"] == "3y"
+    assert long_row["spark"]["points"][0] == 19.0
+    assert len(long_row["spark"]["points"]) <= 24
+    decade = viz_route.assets(month_end=date(2024, 2, 5), account_id=None, window="10y")
+    assert decade["window"] == "10y"
 
     # The market side clamps to the selected date, not the holdings checkpoint.
     early = viz_route.assets(month_end=date(2024, 1, 19), account_id=None)
-    assert early["rows"][0]["price_date"] == "2024-01-19"
-    assert early["rows"][0]["iv"] is None
+    early_abc = next(r for r in early["rows"] if r["symbol"] == "ABC")
+    assert early_abc["price_date"] == "2024-01-19"
+    assert early_abc["iv"] is None
+
+    # _targets_for honors the --symbol filter (scoped rescrapes).
+    from ledger.market.extras import _targets_for
+    scoped = _targets_for(["RIO", "NET"])
+    assert [t.provider_symbol for t in scoped] == ["RIO", "NET"]

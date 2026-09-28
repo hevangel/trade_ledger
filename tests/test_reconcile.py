@@ -162,6 +162,67 @@ def test_name_only_trades_resolve_from_unique_observed_holding_names(tmp_path):
     assert resolved["resolution_evidence_id"] is not None
 
 
+def test_wrapped_fund_name_resolves_trade_and_income_without_family_guess(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        account_id = _seed_account(conn, "WRAP")
+        statement_id = _seed_statement(conn, account_id, "Statements/Test/wrap.pdf", "2026-02-27")
+        for symbol, product in (("AAA", "ALPHA COUNTRY"), ("BBB", "LONG DURATION BOND")):
+            instrument_id = sqlite_db.upsert_instrument(
+                conn, asset_type="etf", symbol=symbol, currency="CAD",
+                name=f"SAMPLE FUND FAMILY {product} ETF",
+            )
+            seed_position(conn, statement_id=statement_id, instrument_id=instrument_id,
+                          quantity=10, currency="CAD")
+        for kind, description in (
+            ("buy", "BOUGHT SAMPLE FUND FAMILY 10 20.000 200.00 | ALPHA COUNTRY ETF | UNSOLICITED | DA"),
+            ("dividend", "SAMPLE FUND FAMILY 10 2.00 202.00 | ALPHA COUNTRY ETF"),
+            ("buy", "BOUGHT SAMPLE FUND FAMILY 10 20.000 200.00"),
+        ):
+            conn.execute(
+                """INSERT INTO transactions(account_id, statement_id, trade_date, txn_type,
+                   quantity, currency, description, resolution_method)
+                   VALUES (?, ?, '2026-02-12', ?, 10, 'CAD', ?, 'unresolved_printed_identity')""",
+                (account_id, statement_id, kind, description),
+            )
+    result = resolve_trade_instruments_from_holdings(db_path)
+    assert result["resolved"] == 2
+    with sqlite_db.session(db_path) as conn:
+        rows = conn.execute("SELECT instrument_id FROM transactions ORDER BY transaction_id").fetchall()
+    assert rows[0][0] == rows[1][0] and rows[0][0] is not None
+    assert rows[2][0] is None
+
+
+def test_income_labels_resolve_from_prior_holdings_without_enabling_generic_journals(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        account = _seed_account(conn, "INCOME")
+        statement = _seed_statement(conn, account, "Statements/Test/income.pdf", "2022-10-31")
+        instrument = sqlite_db.upsert_instrument(
+            conn, asset_type="equity", symbol="FR", currency="CAD",
+            name="FIRSTMAJESTICSILVERCORP",
+        )
+        seed_position(conn, statement_id=statement, instrument_id=instrument,
+                      quantity=100, currency="CAD")
+        for kind, description in (
+            ("dividend", "DIVIDEND FIRSTMAJESTICSILVERCORP 0.0061 24.53 | CASH DIV ON 3007 SHS"),
+            ("journal", "DIVREIN FIRSTMAJESTICSILVERCORP 1 12.33 | REINV@U$9.2167"),
+            ("journal", "DIV REIN FIRSTMAJESTICSILVERCORP 1 12.33"),
+            ("journal", "FIRSTMAJESTICSILVERCORP"),
+        ):
+            conn.execute("""INSERT INTO transactions(account_id,trade_date,txn_type,
+                         quantity,currency,description,resolution_method)
+                         VALUES (?,'2022-12-02',?,1,'CAD',?,'unresolved_printed_identity')""",
+                         (account, kind, description))
+    stats = resolve_trade_instruments_from_holdings(db_path)
+    assert stats["resolved"] == 3
+    with sqlite_db.session(db_path) as conn:
+        ids = [r[0] for r in conn.execute("SELECT instrument_id FROM transactions ORDER BY transaction_id")]
+    assert ids == [instrument, instrument, instrument, None]
+
+
 def test_name_resolution_rejects_generic_ambiguity_and_wrong_currency(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     sqlite_db.init_db(db_path)
@@ -698,3 +759,65 @@ def test_cash_components_skip_blank_cash_in_kind_rows(tmp_path):
 
     assert sorted(delta for _tid, delta in components) == [-700.0, 500.0]
     assert missing == 1
+
+
+def test_cash_components_use_unique_statement_period_row_once(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        account_id = _seed_account(conn, "A1")
+        statement_id = _seed_statement(
+            conn, account_id, "Statements/Test/feb.pdf", "2024-02-29"
+        )
+        conn.execute(
+            """
+            INSERT INTO transactions(
+                account_id, statement_id, trade_date, txn_type,
+                net_amount, cash_delta, cash_effective_date,
+                cash_effective_precision, currency
+            ) VALUES (?, ?, '2024-01-31', 'dividend', 100, 100, NULL,
+                      'statement_period', 'CAD')
+            """,
+            (account_id, statement_id),
+        )
+
+        components, missing = _cash_components(
+            conn,
+            account_id=account_id,
+            currency="CAD",
+            period_start="2024-02-01",
+            period_end="2024-02-29",
+            statement_id=statement_id,
+        )
+
+        prior_components, prior_missing = _cash_components(
+            conn,
+            account_id=account_id,
+            currency="CAD",
+            period_start="2024-01-01",
+            period_end="2024-01-31",
+            statement_id=None,
+        )
+
+        conn.execute(
+            "INSERT INTO transactions(account_id, statement_id, trade_date, txn_type, "
+            "net_amount, cash_delta, cash_effective_date, cash_effective_precision, currency) "
+            "VALUES (?, ?, '2024-01-31', 'dividend', 100, 100, NULL, "
+            "'statement_period', 'CAD')",
+            (account_id, statement_id),
+        )
+        duplicate_components, duplicate_missing = _cash_components(
+            conn,
+            account_id=account_id,
+            currency="CAD",
+            period_start="2024-02-01",
+            period_end="2024-02-29",
+            statement_id=statement_id,
+        )
+
+    assert [delta for _tid, delta in components] == [100.0]
+    assert missing == 0
+    assert prior_components == []
+    assert prior_missing == 0
+    assert duplicate_components == []
+    assert duplicate_missing == 2

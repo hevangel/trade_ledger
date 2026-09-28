@@ -10,6 +10,19 @@ from ledger.db import sqlite as sqlite_db
 from .db_fixtures import seed_cash, seed_position, seed_source, seed_statement
 
 
+def test_yahoo_skip_header_supports_large_lists_and_unicode(monkeypatch):
+    rows = [{"symbol": f"證券{i}", "asset_type": "equity", "quantity": -1} for i in range(25)]
+    monkeypatch.setattr(export_route, "holdings_at", lambda *args: rows)
+    monkeypatch.setattr(export_route, "_yahoo_symbol_map", lambda: {})
+    response = export_route.yahoo_csv(month_end=date(2026, 7, 31))
+    assert response.status_code == 200
+    header = response.headers["x-yahoo-export-skipped"]
+    assert header.startswith("25:")
+    assert header.endswith(",...")
+    assert "%" in header
+    assert len(response.body.decode().splitlines()) == 1
+
+
 def _seed_account(conn, *, source_relpath: str = "Statements/Test/sample.pdf"):
     institution_id = sqlite_db.upsert_institution(conn, "TST", "Test Broker")
     account_id = sqlite_db.upsert_account(
@@ -73,12 +86,12 @@ def test_yahoo_csv_exports_mapped_holdings_and_defaults_to_latest(tmp_path, monk
     assert "ABC.TO,,21.5,10" in lines
     assert "NOCOST.TO,,,1" in lines
     assert "XYZ" not in response.body.decode("utf-8")
-    assert response.headers["x-yahoo-export-skipped"] == "1:XYZ"
+    assert response.headers["x-yahoo-export-skipped"] == "1:XYZ (no Yahoo mapping)"
     assert response.media_type == "text/csv; charset=utf-8"
     assert 'filename="yahoo_portfolio_20240131.csv"' in response.headers["content-disposition"]
 
 
-def test_yahoo_csv_zeroes_short_and_skips_incomplete_rows_and_honours_account_filter(
+def test_yahoo_csv_skips_short_and_incomplete_rows_and_honours_account_filter(
     tmp_path, monkeypatch
 ):
     db_path = tmp_path / "ledger.sqlite"
@@ -143,10 +156,6 @@ def test_yahoo_csv_zeroes_short_and_skips_incomplete_rows_and_honours_account_fi
 
     response_all = export_route.yahoo_csv(month_end=date(2024, 2, 29))
     lines_all = response_all.body.decode("utf-8").strip().splitlines()
-    assert lines_all == [
-        "Symbol,Trade Date,Purchase Price,Quantity",
-        "HELD.TO,,,10",
-        "SHRT.TO,,,0",
-    ]
+    assert lines_all == ["Symbol,Trade Date,Purchase Price,Quantity", "HELD.TO,,,10"]
     skipped = response_all.headers["x-yahoo-export-skipped"]
-    assert skipped == "1:PART"
+    assert skipped == "2:PART (incomplete holding),SHRT (unsupported non-positive quantity)"

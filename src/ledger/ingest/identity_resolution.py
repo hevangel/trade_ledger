@@ -21,6 +21,7 @@ from ..instrument_catalog import (
     listing_for_symbol,
     listing_for_text,
 )
+from ..parsers.hsbc import link_printed_put_assignments, pending_put_assignment_matches
 from ..parsers.name_resolver import PRINTED_FUND_CODE_RE as _PRINTED_FUND_CODE
 from ..parsers.name_resolver import resolve_ticker
 from ..parsers.types import (
@@ -30,12 +31,13 @@ from ..parsers.types import (
     ParsedStatement,
     ParsedTxn,
     ParseResult,
+    SourceSpan,
 )
 from .fund_lookup import lookup_fund_code
 
 # Bump this when the deterministic resolver's meaning changes.  The cache also
 # includes a fingerprint of reviewed aliases and reviewed fund lookups.
-RESOLVER_VERSION = "identity-resolver-v5"
+RESOLVER_VERSION = "identity-resolver-v14"
 
 _EXPLICIT_SYMBOL = re.compile(r"^[A-Z0-9][A-Z0-9.\-]{0,8}$")
 _UNRESOLVED_SYMBOLS = {"", "UNKNOWN", "N/A", "NONE"}
@@ -116,6 +118,7 @@ def _copy_instrument_identity(target: ParsedInstrument, source: ParsedInstrument
     target.security_name = source.security_name
     target.journalable = source.journalable
     target.market_symbol = source.market_symbol
+    target.listing_start_date = source.listing_start_date
 
 
 def _apply_listing(target: ParsedInstrument, listing: ListingIdentity) -> None:
@@ -144,6 +147,7 @@ def _copy_database_identity(target: ParsedInstrument, row: sqlite3.Row) -> None:
     target.option_type = row["option_type"]
     target.option_multiplier = row["option_multiplier"] or 100
     keys = set(row.keys())
+    target.listing_start_date = row["listing_start_date"] if "listing_start_date" in keys else None
     target.issuer_key = row["issuer_key"] if "issuer_key" in keys else None
     target.issuer_name = row["issuer_name"] if "issuer_name" in keys else None
     target.security_key = row["security_key"] if "security_key" in keys else None
@@ -342,8 +346,141 @@ def _resolve_instrument(
     institution_code: str,
     instrument: ParsedInstrument,
     description: str | None = None,
+    as_of: str | None = None,
 ) -> str:
     """Resolve one parsed instrument without guessing from free-form names."""
+    # Alcoa Inc. became Arconic; the new Alcoa Corporation reused AA on
+    # 2016-11-01. Never replace TD's printed NYSE ticker with a Vienna symbol.
+    if institution_code == "TD_WB" and instrument.currency == "USD" and instrument.asset_type == "equity" and as_of:
+        name = (instrument.name or "").strip()
+        old_alcoa = re.fullmatch(
+            r"(?:-?[\d,]+\s+)?ALCOA\s*INC(?:-NEW)?(?:\s*\*)?(?:\s+-?[\d,]+(?:\.\d+)?){0,3}",
+            name, re.IGNORECASE,
+        )
+        new_alcoa = re.fullmatch(
+            r"(?:-?[\d,]+\s+)?ALCOA\s*CORP(?:ORATION)?(?:\s+-?[\d,]+(?:\.\d+)?){0,3}",
+            name, re.IGNORECASE,
+        )
+        is_old = old_alcoa and as_of <= "2016-11-30"
+        is_new = new_alcoa and as_of >= "2016-11-01"
+        if is_old or is_new:
+            instrument.symbol = "AA"
+            instrument.name = "Alcoa Inc. (pre-November 2016)" if is_old else "Alcoa Corporation"
+            instrument.listing_start_date = None if is_old else "2016-11-01"
+            instrument.exchange = "NYSE"
+            instrument.issuer_key = "issuer:alcoa-inc-pre-2016" if is_old else "issuer:alcoa-corporation"
+            instrument.issuer_name = instrument.name
+            instrument.security_key = "security:alcoa-inc-common-pre-2016" if is_old else "security:alcoa-corporation-common"
+            instrument.security_name = instrument.name + " common shares"
+            instrument.market_symbol = None
+            instrument.journalable = False
+            _set_resolution(instrument, "reviewed_listing_generation", 1.0)
+            return "reviewed_listing_generation"
+    # January 2016 TD holdings print CDV beside this compact common-share
+    # name. The acquisition's TEMP entitlement is a separate unresolved claim.
+    if (institution_code == "TD_WB" and instrument.currency == "CAD"
+            and instrument.asset_type == "equity"
+            and re.fullmatch(r"COM\s*DEV\s*INTL\s*LTD\s*\*?",
+                             (instrument.name or "").strip(), re.IGNORECASE)):
+        instrument.symbol = "CDV"
+        instrument.name = "COM DEV International Ltd."
+        instrument.exchange = "TSX"
+        _set_resolution(instrument, "reviewed_printed_name", 1.0)
+        return "reviewed_printed_name"
+    # ARNC was reused in April 2020 by the spun-off corporation. Keep the
+    # old Arconic Inc. listing distinct, including TD's delayed exchange debit.
+    old_arconic_name = re.fullmatch(
+        r"ARCONIC\s*INC(?:\s*\*)?(?:\s+-?[\d,]+(?:\.\d+)?){0,3}",
+        (instrument.name or "").strip(), re.IGNORECASE,
+    )
+    if (institution_code == "TD_WB" and instrument.currency == "USD"
+            and instrument.asset_type == "equity" and as_of
+            and "2016-11-01" <= as_of <= "2020-04-30"
+            and (old_arconic_name or (instrument.symbol == "ARNC" and as_of < "2020-04-01"))):
+        instrument.symbol = "ARNC"
+        instrument.name = "Arconic Inc. (pre-April 2020)"
+        instrument.listing_start_date = "2016-11-01"
+        instrument.exchange = "NYSE"
+        instrument.issuer_key = "issuer:arconic-inc-pre-2020"
+        instrument.issuer_name = "Arconic Inc. (renamed Howmet Aerospace)"
+        instrument.security_key = "security:arconic-inc-common-pre-2020"
+        instrument.security_name = "Arconic Inc. common shares (pre-April 2020)"
+        instrument.market_symbol = None
+        instrument.journalable = False
+        _set_resolution(instrument, "reviewed_listing_generation", 1.0)
+        return "reviewed_listing_generation"
+    if (institution_code == "TD_WB" and instrument.currency == "USD"
+            and instrument.asset_type == "equity" and as_of and as_of >= "2020-04-01"
+            and re.fullmatch(r"ARCONIC\s+CORP(?:\s+-?[\d,]+(?:\.\d+)?){0,3}",
+                             (instrument.name or "").strip(), re.IGNORECASE)):
+        instrument.symbol = "ARNC"
+        instrument.name = "Arconic Corporation"
+        instrument.listing_start_date = None
+        instrument.exchange = "NYSE"
+        instrument.issuer_key = "issuer:arconic-corporation"
+        instrument.issuer_name = "Arconic Corporation"
+        instrument.security_key = "security:arconic-corporation-common"
+        instrument.security_name = "Arconic Corporation common shares"
+        instrument.market_symbol = None
+        instrument.journalable = False
+        _set_resolution(instrument, "reviewed_listing_generation", 1.0)
+        return "reviewed_listing_generation"
+    # DTCC OTC 040 (2011-03-01) identifies the suspended Battery security.
+    # Require its complete reviewed name; historical OTC symbols are not
+    # substituted for the blank broker symbol.
+    if (institution_code == "TD_WB" and instrument.currency == "CAD"
+            and instrument.asset_type == "equity" and as_of and as_of >= "2011-03-01"
+            and instrument.resolution_method == "unresolved_printed_identity"
+            and re.fullmatch(r"BATTERY\s*TECHNOLOGIES\s*INC", instrument.name or "", re.IGNORECASE)):
+        instrument.symbol = ""
+        instrument.name = "Battery Technologies Inc."
+        instrument.issuer_key = "issuer:battery-technologies"
+        instrument.issuer_name = instrument.name
+        instrument.security_key = "cusip:07132T102"
+        instrument.security_name = "Battery Technologies Inc. common shares"
+        instrument.market_symbol = None
+        instrument.exchange = None
+        instrument.journalable = False
+        _set_resolution(instrument, "reviewed_security_identifier", 1.0)
+        return "reviewed_security_identifier"
+    # Nortel's June 20, 2013 issuer/monitor notice identifies the corporation's
+    # common shares separately from Nortel Networks Limited preferred shares.
+    if (institution_code == "TD_WB" and instrument.currency == "CAD"
+            and instrument.asset_type == "equity" and as_of and as_of >= "2013-06-28"
+            and instrument.resolution_method == "unresolved_printed_identity"
+            and re.fullmatch(r"NORTEL\s*NETWORKS\s+CORP", instrument.name or "", re.IGNORECASE)):
+        instrument.symbol = ""
+        instrument.name = "Nortel Networks Corporation"
+        instrument.issuer_key = "issuer:nortel-networks-corporation"
+        instrument.issuer_name = instrument.name
+        instrument.security_key = "cusip:656568508"
+        instrument.security_name = "Nortel Networks Corporation common shares"
+        instrument.market_symbol = None
+        instrument.exchange = None
+        instrument.journalable = False
+        _set_resolution(instrument, "reviewed_security_identifier", 1.0)
+        return "reviewed_security_identifier"
+
+    # Altaba's issuer notice dated 2023-02-17 identifies the post-dissolution
+    # claim as CUSIP 021ESC017, separately from the old 021346101 shares.
+    # Exact TD escrow wording only; the identifier is never a ticker alias.
+    if (institution_code == "TD_WB" and instrument.currency == "USD"
+            and instrument.asset_type in {"equity", "other"}
+            and re.fullmatch(r"ESCROW-ALTABA\s+INC(?:\s+-?[\d,]+(?:\.\d+)?){0,3}",
+                             (instrument.name or "").strip(), re.IGNORECASE)):
+        instrument.asset_type = "other"
+        instrument.symbol = ""
+        instrument.name = "ESCROW-ALTABA INC"
+        instrument.issuer_key = "issuer:altaba"
+        instrument.issuer_name = "Altaba Inc."
+        instrument.security_key = "cusip:021ESC017"
+        instrument.security_name = "Altaba post-dissolution escrow claim"
+        instrument.market_symbol = None
+        instrument.exchange = None
+        instrument.journalable = False
+        _set_resolution(instrument, "reviewed_security_identifier", 1.0)
+        return "reviewed_security_identifier"
+
     # A fully printed option contract is already a stronger identity than any
     # underlying ticker catalog entry. Resolving NTR/BCE/etc. through the
     # listing catalog would erase expiry, strike, and call/put identity and
@@ -478,6 +615,7 @@ def _same_statement_holding(
             item.option_strike,
             item.option_type,
             item.option_multiplier,
+            item.listing_start_date,
         ): item
         for item in targets
     }
@@ -495,7 +633,10 @@ def _same_statement_symbol_holding(
     the resolved holding identity prevents asset-type-only key splits without
     using a name or a reconciliation residual.
     """
-    if transaction.instrument is None:
+    if (
+        transaction.instrument is None
+        or transaction.instrument.asset_type not in {"equity", "etf"}
+    ):
         return None
     symbol = compact_identity(transaction.instrument.symbol)
     currency = transaction.instrument.currency
@@ -504,6 +645,7 @@ def _same_statement_symbol_holding(
         for position in statement.positions
         if position.instrument.currency == currency
         and compact_identity(position.instrument.symbol) == symbol
+        and position.instrument.asset_type in {"equity", "etf"}
     ]
     distinct = {
         (
@@ -515,6 +657,7 @@ def _same_statement_symbol_holding(
             item.option_strike,
             item.option_type,
             item.option_multiplier,
+            item.listing_start_date,
         ): item
         for item in matches
     }
@@ -541,6 +684,7 @@ def resolve_parse_result(
                 conn,
                 institution_code=institution_code,
                 instrument=position.instrument,
+                as_of=statement.period_end,
             )
             if method == "unresolved_printed_identity":
                 quarantine = ParsedQuarantine(
@@ -580,6 +724,7 @@ def resolve_parse_result(
                 institution_code=institution_code,
                 instrument=transaction.instrument,
                 description=transaction.description,
+                as_of=transaction.trade_date,
             )
             if method == "printed_symbol":
                 holding = _same_statement_symbol_holding(statement, transaction)
@@ -615,8 +760,30 @@ def resolve_parse_result(
                     institution_code=institution_code,
                     instrument=transaction.related_instrument,
                     description=transaction.description,
+                    as_of=transaction.trade_date,
                 )
                 if related_method == "unresolved_printed_identity":
                     transaction.related_instrument = None
                 methods[f"related:{related_method}"] += 1
+        if institution_code == "HSBC_IDI" and result.parser_name == "hsbc":
+            link_printed_put_assignments(statement)
+            pending_candidates = []
+            for option in statement.transactions:
+                if "\nPending transactions\n" not in option.raw_line:
+                    continue
+                pending = option.raw_line.split("\nPending transactions\n", 1)[1]
+                for name, raw in pending_put_assignment_matches(option, pending):
+                    listing = listing_for_text(name, option.currency, institution_code=institution_code)
+                    if listing and listing.symbol == option.instrument.option_root:
+                        pending_candidates.append((option, raw))
+            for option, raw in pending_candidates:
+                if (sum(o is option for o, _ in pending_candidates) != 1
+                        or sum(r == raw for _, r in pending_candidates) != 1):
+                    continue
+                option.txn_type = "option_assignment"
+                option.position_delta = option.quantity
+                option.cash_delta = 0.0
+                option.source_span = SourceSpan(
+                    raw_text=option.raw_line, parser_rule="hsbc:pending_put_assignment",
+                )
     return dict(sorted(methods.items()))
