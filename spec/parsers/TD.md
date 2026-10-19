@@ -325,6 +325,20 @@ The June 2025 USD exercised-share buy and following sale print `CARVANA CO
 CL-A` without a ticker. The same account's preceding holdings print CVNA, so
 this exact USD class name resolves to that instrument.
 
+## Spaced conversion rows pair by printed reference (2.11.0)
+
+The 2026 monthly statements print the journal conversion in a spaced, signed
+layout: `Conversion JJ014 TTO 58MRB0F @1.4067 -28.13 46,804.77` on the CAD
+account and `Conversion JJ014 TFR 58MRB0E @1.4067 20.00 3,093.47` on the USD
+account. The parser accepts this shape alongside the 2016 legacy layout
+(glued direction/account, unsigned amount). A printed sign and the printed
+direction encode the same fact; when both print, they must agree, and a
+contradicting row stays quarantined. Each leg remains a native-currency cash
+movement in its own account; the printed rate does not create a converted
+ledger amount. `ingest reconcile` pairs the two legs by the shared printed
+reference and rate (see `spec/RECONCILIATION.md`), so the September 2026
+conversion pairs link as counterparts and the cash checks reconcile.
+
 ## Statement-period cash (2.10.5)
 
 A prior-month-end dividend printed as the first dated activity in the next

@@ -23,6 +23,16 @@ from ..statement_selection import canonical_statement_clause
 
 TRANSFER_TYPES = {"transfer_in", "transfer_out", "journal"}
 AUTO_TRANSFER_NOTE_RE = re.compile(r"auto: matched transfer transactions (\d+) <-> (\d+)")
+AUTO_CONVERSION_NOTE_RE = re.compile(r"auto: matched currency conversion transactions (\d+) <-> (\d+)")
+# TD prints the same journal reference and rate on both legs of one CAD<->USD
+# conversion ("Conversion JJ014 TTO 58MRB0F @1.4067 -28.13 ...", legacy
+# "WM401 TTO77FF49A@1.3283 46,780.00 ..."). HSBC prints a per-leg reference
+# (6Y6HF9F vs 6Y6HF9E) so only the TD reference grammar pairs here.
+FX_CONVERSION_LEG_RE = re.compile(
+    r"^(?:Conversion\s+)?(?P<reference>[A-Z]{2}\d+)\s+(?P<direction>TTO|TFR)"
+    r"\s*(?P<account>[A-Z0-9]+)\s*@(?P<rate>\d+(?:\.\d+)?)",
+    re.IGNORECASE,
+)
 RECONCILIATION_KEY_PREFIX = "recon:v1:"
 EXACT_TOLERANCE = 1e-9
 POSITION_TOLERANCE = 1e-8
@@ -413,13 +423,18 @@ def resolve_trade_instruments_from_holdings(
 
 def _clear_auto_transfer_links(conn: sqlite3.Connection) -> int:
     rows = conn.execute(
-        "SELECT notes FROM account_links WHERE notes LIKE 'auto: matched transfer transactions %'"
+        """
+        SELECT notes FROM account_links
+         WHERE notes LIKE 'auto: matched transfer transactions %'
+            OR notes LIKE 'auto: matched currency conversion transactions %'
+        """
     ).fetchall()
     transaction_ids: set[int] = set()
     for row in rows:
-        match = AUTO_TRANSFER_NOTE_RE.search(row["notes"] or "")
-        if match:
-            transaction_ids.update({int(match.group(1)), int(match.group(2))})
+        for note_re in (AUTO_TRANSFER_NOTE_RE, AUTO_CONVERSION_NOTE_RE):
+            match = note_re.search(row["notes"] or "")
+            if match:
+                transaction_ids.update({int(match.group(1)), int(match.group(2))})
 
     if transaction_ids:
         placeholders = ",".join("?" * len(transaction_ids))
@@ -434,7 +449,11 @@ def _clear_auto_transfer_links(conn: sqlite3.Connection) -> int:
             [*transaction_ids, *transaction_ids],
         )
     deleted = conn.execute(
-        "DELETE FROM account_links WHERE notes LIKE 'auto: matched transfer transactions %'"
+        """
+        DELETE FROM account_links
+         WHERE notes LIKE 'auto: matched transfer transactions %'
+            OR notes LIKE 'auto: matched currency conversion transactions %'
+        """
     ).rowcount
     return int(deleted or 0)
 
@@ -552,6 +571,132 @@ def _journal_compatible(
     return abs(in_quantity - expected) <= 1e-8
 
 
+def _link_fx_conversions(
+    conn: sqlite3.Connection,
+    *,
+    date_window_days: int = 7,
+) -> dict:
+    """Pair printed cross-currency conversion legs by their shared reference.
+
+    TD prints the same journal reference and rate on both legs of one
+    CAD<->USD conversion; each leg stays in its own account and currency and
+    the amounts satisfy the printed rate. Legs link only on an exact printed
+    reference, matching rate, opposing signs, different accounts and
+    currencies, and rate-consistent amounts inside the date window; ambiguous
+    candidates stay unpaired. Legs without the TD reference grammar (for
+    example HSBC prints a per-leg reference) never pair here.
+    """
+    rows = conn.execute(
+        f"""
+        SELECT t.transaction_id, t.account_id, t.trade_date, t.txn_type,
+               t.instrument_id, t.net_amount, t.cash_delta, t.currency, t.description
+          FROM transactions t
+         WHERE t.txn_type = 'fx_conversion'
+           AND t.counterpart_txn_id IS NULL
+           AND {canonical_statement_clause("t.statement_id")}
+         ORDER BY t.trade_date, t.transaction_id
+        """
+    ).fetchall()
+    legs: list[dict[str, object]] = []
+    for row in rows:
+        match = FX_CONVERSION_LEG_RE.match(row["description"] or "")
+        if match is None:
+            continue
+        amount = _cash_delta(row)
+        if abs(amount) <= CASH_TOLERANCE:
+            continue
+        direction = match.group("direction").upper()
+        if (amount < 0) != (direction == "TTO"):
+            continue
+        legs.append({
+            "transaction_id": int(row["transaction_id"]),
+            "account_id": int(row["account_id"]),
+            "trade_date": str(row["trade_date"]),
+            "currency": row["currency"] or "",
+            "reference": match.group("reference").upper(),
+            "rate": float(match.group("rate")),
+            "amount": amount,
+        })
+
+    outgoing = [leg for leg in legs if leg["amount"] < 0]
+    incoming = [leg for leg in legs if leg["amount"] > 0]
+    matched_incoming_ids: set[int] = set()
+    matched = 0
+    ambiguous = 0
+    for out_leg in outgoing:
+        out_date = _parse_date(str(out_leg["trade_date"]))
+        if out_date is None:
+            continue
+        candidates: list[tuple[int, dict[str, object]]] = []
+        for in_leg in incoming:
+            if in_leg["transaction_id"] in matched_incoming_ids:
+                continue
+            if in_leg["account_id"] == out_leg["account_id"]:
+                continue
+            if in_leg["currency"] == out_leg["currency"]:
+                continue
+            if in_leg["reference"] != out_leg["reference"] or in_leg["rate"] != out_leg["rate"]:
+                continue
+            in_date = _parse_date(str(in_leg["trade_date"]))
+            if in_date is None:
+                continue
+            days_apart = abs((in_date - out_date).days)
+            if days_apart > date_window_days:
+                continue
+            out_abs = abs(out_leg["amount"])
+            in_abs = float(in_leg["amount"])
+            rate = float(out_leg["rate"])
+            if not (
+                abs(out_abs - in_abs * rate) <= CASH_TOLERANCE
+                or abs(in_abs - out_abs * rate) <= CASH_TOLERANCE
+            ):
+                continue
+            candidates.append((days_apart, in_leg))
+        if not candidates:
+            continue
+        candidates.sort(key=lambda item: (item[0], item[1]["trade_date"], item[1]["transaction_id"]))
+        best_distance = candidates[0][0]
+        best = [candidate for distance, candidate in candidates if distance == best_distance]
+        if len(best) != 1:
+            ambiguous += 1
+            continue
+        in_leg = best[0]
+        out_id = int(out_leg["transaction_id"])
+        in_id = int(in_leg["transaction_id"])
+        conn.execute(
+            """
+            UPDATE transactions
+               SET counterpart_account_id = ?, counterpart_txn_id = ?
+             WHERE transaction_id = ?
+            """,
+            (in_leg["account_id"], in_id, out_id),
+        )
+        conn.execute(
+            """
+            UPDATE transactions
+               SET counterpart_account_id = ?, counterpart_txn_id = ?
+             WHERE transaction_id = ?
+            """,
+            (out_leg["account_id"], out_id, in_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO account_links(from_account_id, to_account_id, transfer_date, notes)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                out_leg["account_id"],
+                in_leg["account_id"],
+                min(str(out_leg["trade_date"]), str(in_leg["trade_date"])),
+                f"auto: matched currency conversion transactions {out_id} <-> {in_id}",
+            ),
+        )
+        matched_incoming_ids.add(in_id)
+        matched += 1
+
+    return {"matched": matched, "ambiguous": ambiguous}
+
+
 def link_transfers(
     path: Path | str | None = None,
     *,
@@ -664,11 +809,15 @@ def link_transfers(
             matched_incoming_ids.add(in_id)
             matched += 1
 
+        conversions = _link_fx_conversions(conn, date_window_days=date_window_days)
+
     return {
         "matched": matched,
         "cleared": cleared,
         "ambiguous": ambiguous,
         "skipped_missing_key": skipped_missing_key,
+        "conversions_matched": conversions["matched"],
+        "conversions_ambiguous": conversions["ambiguous"],
     }
 
 

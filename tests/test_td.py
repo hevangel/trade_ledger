@@ -858,6 +858,81 @@ def test_td_legacy_cross_currency_conversion_preserves_each_printed_cash_leg():
         assert validate_parse_result(result).is_valid
 
 
+def test_td_modern_spaced_conversion_preserves_each_printed_sign():
+    # The 2026 layout prints spaced tokens and a signed amount on the
+    # outgoing leg ("Conversion JJ014 TTO AB12CDU @1.4067 -28.13 771.87");
+    # the incoming leg prints an unsigned positive TFR amount.
+    pdf = load_fixture("td/modern_monthly.txt")
+    pdf.pages = [
+        page.replace(
+            "Oct 5 Buy ALPHA CORP (AAA) 10 20.00 200.00 800.00",
+            "\n".join((
+                "Oct 5 Buy ALPHA CORP (AAA) 10 20.00 200.00 800.00",
+                "Oct 9 Conversion JJ014 TTO AB12CDU @1.4067 -28.13 771.87",
+            )),
+        ).replace("Ending cash balance $800.00", "Ending cash balance $771.87")
+        .replace(
+            "Ending cash balance -$49,649.99",
+            "\n".join((
+                "Oct 9 Conversion JJ014 TFR AB12CDC @1.4067 20.00 -49,629.99",
+                "Ending cash balance -$49,629.99",
+            )),
+        )
+        for page in pdf.pages
+    ]
+    result = TDParser().parse(pdf)
+    cad = next(
+        statement
+        for statement in result.statements
+        if statement.account.base_currency == "CAD"
+    )
+    usd = next(
+        statement
+        for statement in result.statements
+        if statement.account.base_currency == "USD"
+    )
+    cad_conversion = next(
+        row for row in cad.transactions if row.txn_type == "fx_conversion"
+    )
+    usd_conversion = next(
+        row for row in usd.transactions if row.txn_type == "fx_conversion"
+    )
+    assert cad_conversion.net_amount == -28.13
+    assert cad_conversion.instrument is None
+    assert "JJ014 TTO" in (cad_conversion.description or "")
+    assert usd_conversion.net_amount == 20.0
+    assert not cad.quarantine
+    assert not usd.quarantine
+    for statement in (cad, usd):
+        cash_scope = next(
+            scope for scope in statement.snapshot_sets if scope.section_type == "cash"
+        )
+        assert cash_scope.completeness == "complete"
+    assert validate_parse_result(result).is_valid
+
+
+def test_td_conversion_sign_contradicting_direction_stays_quarantined():
+    pdf = load_fixture("td/modern_monthly.txt")
+    pdf.pages = [
+        page.replace(
+            "Oct 5 Buy ALPHA CORP (AAA) 10 20.00 200.00 800.00",
+            "Oct 9 Conversion JJ014 TFR AB12CDU @1.4067 -28.13 771.87",
+        ).replace("Ending cash balance $800.00", "Ending cash balance $771.87")
+        for page in pdf.pages
+    ]
+    result = TDParser().parse(pdf)
+    cad = next(
+        statement
+        for statement in result.statements
+        if statement.account.base_currency == "CAD"
+    )
+    assert not any(row.txn_type == "fx_conversion" for row in cad.transactions)
+    assert any(
+        "printed sign contradicts its printed direction" in row.reason
+        for row in cad.quarantine
+    )
+
+
 def test_td_legacy_corporate_action_legs_require_printed_balance_chain():
     pdf = load_fixture("td/legacy_cash_comparison.txt")
     pdf.pages = [

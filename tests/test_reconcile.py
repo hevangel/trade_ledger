@@ -104,6 +104,102 @@ def test_transfer_and_position_reconciliation_links_unambiguous_rows(tmp_path):
     assert [row["quantity_attributed"] for row in position_links] == [-10.0, 10.0]
 
 
+def _seed_fx_conversion(conn, account_id: int, statement_id: int, description: str,
+                        amount: float, currency: str, trade_date: str) -> int:
+    return conn.execute(
+        """
+        INSERT INTO transactions(account_id, statement_id, trade_date, txn_type,
+                                 net_amount, cash_delta, currency, description)
+        VALUES (?, ?, ?, 'fx_conversion', ?, ?, ?, ?)
+        RETURNING transaction_id
+        """,
+        (account_id, statement_id, trade_date, amount, amount, currency, description),
+    ).fetchone()[0]
+
+
+def test_fx_conversion_legs_pair_only_on_matching_printed_reference(tmp_path):
+    db_path = tmp_path / "ledger.sqlite"
+    sqlite_db.init_db(db_path)
+    with sqlite_db.session(db_path) as conn:
+        cad_account_id = _seed_account(conn, "A1")
+        usd_account_id = _seed_account(conn, "A2")
+        cad_statement_id = _seed_statement(
+            conn, cad_account_id, "Statements/Test/cad.pdf", "2024-02-29"
+        )
+        usd_statement_id = _seed_statement(
+            conn, usd_account_id, "Statements/Test/usd.pdf", "2024-02-29"
+        )
+        jj014_out = _seed_fx_conversion(
+            conn, cad_account_id, cad_statement_id,
+            "Conversion JJ014 TTO A1U @1.4067 -28.13 46,804.77",
+            -28.13, "CAD", "2024-02-05",
+        )
+        jj014_in = _seed_fx_conversion(
+            conn, usd_account_id, usd_statement_id,
+            "Conversion JJ014 TFR A1C @1.4067 20.00 3,093.47",
+            20.0, "USD", "2024-02-05",
+        )
+        # Same reference and rate, but the amounts violate the printed rate.
+        jj055_out = _seed_fx_conversion(
+            conn, cad_account_id, cad_statement_id,
+            "Conversion JJ055 TTO A1U @2.00 -50.00 46,754.77",
+            -50.0, "CAD", "2024-02-07",
+        )
+        jj055_in = _seed_fx_conversion(
+            conn, usd_account_id, usd_statement_id,
+            "Conversion JJ055 TFR A1C @2.00 60.00 3,153.47",
+            60.0, "USD", "2024-02-07",
+        )
+        # HSBC prints a per-leg reference; only the TD reference grammar pairs.
+        hsbc_out = _seed_fx_conversion(
+            conn, cad_account_id, cad_statement_id,
+            "CAD/USD6Y6HF9F@1.357620 (100.00)",
+            -100.0, "CAD", "2024-02-08",
+        )
+        hsbc_in = _seed_fx_conversion(
+            conn, usd_account_id, usd_statement_id,
+            "CAD/USD6Y6HF9E@1.357620 73.65",
+            73.65, "USD", "2024-02-08",
+        )
+
+    summary = link_transfers(db_path)
+    assert summary["conversions_matched"] == 1
+    assert summary["conversions_ambiguous"] == 0
+
+    # Re-running clears and re-links the same pair (idempotent).
+    summary = link_transfers(db_path)
+    assert summary["conversions_matched"] == 1
+
+    with sqlite_db.session(db_path) as conn:
+        linked = conn.execute(
+            """
+            SELECT transaction_id, counterpart_account_id, counterpart_txn_id
+              FROM transactions
+             WHERE transaction_id IN (?, ?)
+            """,
+            (jj014_out, jj014_in),
+        ).fetchall()
+        unlinked = conn.execute(
+            """
+            SELECT transaction_id, counterpart_txn_id FROM transactions
+             WHERE transaction_id IN (?, ?, ?, ?) AND counterpart_txn_id IS NOT NULL
+            """,
+            (jj055_out, jj055_in, hsbc_out, hsbc_in),
+        ).fetchall()
+        notes = conn.execute(
+            "SELECT notes FROM account_links"
+        ).fetchall()
+
+    by_id = {row["transaction_id"]: row for row in linked}
+    assert by_id[jj014_out]["counterpart_account_id"] == usd_account_id
+    assert by_id[jj014_out]["counterpart_txn_id"] == jj014_in
+    assert by_id[jj014_in]["counterpart_account_id"] == cad_account_id
+    assert by_id[jj014_in]["counterpart_txn_id"] == jj014_out
+    assert unlinked == []
+    assert len(notes) == 1
+    assert "auto: matched currency conversion transactions" in notes[0]["notes"]
+
+
 def test_name_only_trades_resolve_from_unique_observed_holding_names(tmp_path):
     db_path = tmp_path / "ledger.sqlite"
     sqlite_db.init_db(db_path)

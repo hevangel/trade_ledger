@@ -138,10 +138,15 @@ RE_LEGACY_TRADE_ROW = re.compile(
     rf"({_ACTIVITY_NUMBER})\s+({_ACTIVITY_NUMBER})\s*$"
 )
 RE_TD_REFERENCE = re.compile(r"\b[A-Z]{2}-\d{6}\b")
+# The 2016 legacy shape prints the direction glued to the account and an
+# unsigned amount ("WM401 TTO77FF49A@1.3283 46,780.00 1.73"); the 2026 shape
+# prints spaced tokens and a signed amount
+# ("JJ014 TTO 58MRB0F @1.4067 -28.13 46,804.77"). Both name the same
+# reference on both legs of one conversion.
 RE_CURRENCY_CONVERSION = re.compile(
-    r"^(?P<reference>[A-Z]{2}\d+)\s+(?P<direction>TTO|TFR)"
-    r"(?P<account>[A-Z0-9]+)@(?P<rate>\d+\.\d+)\s+"
-    r"(?P<amount>[\d,]+\.\d{2})\s+"
+    r"^(?P<reference>[A-Z]{2}\d+)\s+(?P<direction>TTO|TFR)\s*(?P<account>[A-Z0-9]+)"
+    r"\s*@(?P<rate>\d+\.\d+)\s+"
+    r"(?P<amount>-?[\d,]+\.\d{2})\s+"
     r"(?P<balance>-?[\d,]+\.\d{2})$",
     re.IGNORECASE,
 )
@@ -1937,7 +1942,8 @@ def _parse_activity(body: str, currency: str, year_end: int,
                 state.uncertain = True
                 cur = None
                 continue
-            amount = parse_money(conversion.group("amount"))
+            amount_text = conversion.group("amount")
+            amount = parse_money(amount_text)
             if amount is None:
                 stmt.quarantine.append(ParsedQuarantine(
                     raw_line=ln,
@@ -1946,7 +1952,19 @@ def _parse_activity(body: str, currency: str, year_end: int,
                 state.uncertain = True
                 cur = None
                 continue
-            amount = (-1 if conversion.group("direction").upper() == "TTO" else 1) * amount
+            direction = conversion.group("direction").upper()
+            printed_negative = amount_text.startswith("-")
+            if printed_negative and direction != "TTO":
+                # Direction and a printed sign encode the same fact; when both
+                # print they must agree, otherwise the row is misread.
+                stmt.quarantine.append(ParsedQuarantine(
+                    raw_line=ln,
+                    reason="currency conversion row's printed sign contradicts its printed direction",
+                ))
+                state.uncertain = True
+                cur = None
+                continue
+            amount = -abs(amount) if direction == "TTO" else abs(amount)
             printed_signed = True
         elif verb_key and verb_key.casefold() == "disposition":
             numeric_tail = RE_ACTIVITY_NUMERIC_TAIL.search(desc)
@@ -2233,7 +2251,7 @@ def _parse_activity(body: str, currency: str, year_end: int,
 # ---------------------------------------------------------------- Parser
 class TDParser:
     NAME = "td"
-    VERSION = "2.10.32"
+    VERSION = "2.11.0"
 
     def can_handle(self, folder_name: str, first_page_text: str) -> bool:
         if folder_name == "TD Webbroker":

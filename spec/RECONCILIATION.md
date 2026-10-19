@@ -287,7 +287,8 @@ The CLI command performs five separate derived-data passes:
 1. link printed corporate-action leg pairs (below) so a re-ingest's fresh
    transaction rows regain their counterpart links and recorded ratios;
 2. resolve defensible name-only buys/sells from observed holdings;
-3. pair unambiguous transfer counterparts;
+3. pair unambiguous transfer counterparts, plus printed cross-currency
+   conversion pairs (below);
 4. rebuild `position_transaction_links` for complete position scopes; and
 5. replace generated `recon:v1:*` result rows and their components with the
    position, cash, and total equations described above.
@@ -308,6 +309,18 @@ are enforced. Equally near candidates are skipped as ambiguous. Thus a
 DLR/DLR.U journal can pair at 1:1, while two listings that merely share an
 issuer/company name cannot. Reconciliation never treats different canonical
 keys as identical just to make an equation balance.
+
+Printed cross-currency conversion legs pair separately from the
+same-currency amount matching. TD prints the same journal reference and rate
+on both legs of one CAD<->USD conversion, so two `fx_conversion` rows link
+as counterparts only when both print the TD reference grammar, the reference
+and rate match exactly, the signs oppose, the accounts and currencies
+differ, the amounts satisfy the printed rate within one cent, and the dates
+sit inside the transfer date window; ambiguous candidates stay unpaired.
+Each leg keeps its native-currency amount — the printed rate never creates a
+converted ledger amount — and HSBC-style per-leg references
+(`6Y6HF9F`/`6Y6HF9E`) do not pair. Like transfer links, conversion links are
+derived state that is cleared and rebuilt on every reconcile run.
 
 ## Corporate-action leg pairs in the position rollforward
 

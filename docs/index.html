@@ -2611,7 +2611,8 @@ does not parse the reconciliation key or free-text reason to infer semantics.</p
 <li>link printed corporate-action leg pairs (below) so a re-ingest's fresh
    transaction rows regain their counterpart links and recorded ratios;</li>
 <li>resolve defensible name-only buys/sells from observed holdings;</li>
-<li>pair unambiguous transfer counterparts;</li>
+<li>pair unambiguous transfer counterparts, plus printed cross-currency
+   conversion pairs (below);</li>
 <li>rebuild <code>position_transaction_links</code> for complete position scopes; and</li>
 <li>replace generated <code>recon:v1:*</code> result rows and their components with the
    position, cash, and total equations described above.</li>
@@ -2631,6 +2632,17 @@ are enforced. Equally near candidates are skipped as ambiguous. Thus a
 DLR/DLR.U journal can pair at 1:1, while two listings that merely share an
 issuer/company name cannot. Reconciliation never treats different canonical
 keys as identical just to make an equation balance.</p>
+<p>Printed cross-currency conversion legs pair separately from the
+same-currency amount matching. TD prints the same journal reference and rate
+on both legs of one CAD&lt;-&gt;USD conversion, so two <code>fx_conversion</code> rows link
+as counterparts only when both print the TD reference grammar, the reference
+and rate match exactly, the signs oppose, the accounts and currencies
+differ, the amounts satisfy the printed rate within one cent, and the dates
+sit inside the transfer date window; ambiguous candidates stay unpaired.
+Each leg keeps its native-currency amount — the printed rate never creates a
+converted ledger amount — and HSBC-style per-leg references
+(<code>6Y6HF9F</code>/<code>6Y6HF9E</code>) do not pair. Like transfer links, conversion links are
+derived state that is cleared and rebuilt on every reconcile run.</p>
 <h2 id="corporate-action-leg-pairs-in-the-position-rollforward">Corporate-action leg pairs in the position rollforward</h2>
 <p>The position rollforward resolves printed corporate-action leg pairs
 (merger, exchange, split, spinoff) instead of leaving them as missing
@@ -4532,6 +4544,18 @@ its printed withdrawal only when the amount chains to the cash balance.</p>
 <p>The June 2025 USD exercised-share buy and following sale print <code>CARVANA CO
 CL-A</code> without a ticker. The same account's preceding holdings print CVNA, so
 this exact USD class name resolves to that instrument.</p>
+<h2 id="spaced-conversion-rows-pair-by-printed-reference-2110">Spaced conversion rows pair by printed reference (2.11.0)</h2>
+<p>The 2026 monthly statements print the journal conversion in a spaced, signed
+layout: <code>Conversion JJ014 TTO 58MRB0F @1.4067 -28.13 46,804.77</code> on the CAD
+account and <code>Conversion JJ014 TFR 58MRB0E @1.4067 20.00 3,093.47</code> on the USD
+account. The parser accepts this shape alongside the 2016 legacy layout
+(glued direction/account, unsigned amount). A printed sign and the printed
+direction encode the same fact; when both print, they must agree, and a
+contradicting row stays quarantined. Each leg remains a native-currency cash
+movement in its own account; the printed rate does not create a converted
+ledger amount. <code>ingest reconcile</code> pairs the two legs by the shared printed
+reference and rate (see <code>spec/RECONCILIATION.md</code>), so the September 2026
+conversion pairs link as counterparts and the cash checks reconcile.</p>
 <h2 id="statement-period-cash-2105">Statement-period cash (2.10.5)</h2>
 <p>A prior-month-end dividend printed as the first dated activity in the next
 complete cash section carries its printed event date, amount, and running
